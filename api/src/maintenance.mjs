@@ -2,8 +2,8 @@
 // (see infra/oracle) or by hand:
 //   node src/maintenance.mjs config.json
 //
-//  1. Deletes accounts inactive for 90 days, with their sessions and decks, and
-//     expired sessions.
+//  1. Deletes accounts inactive for 90 days, with their sign-ins, sessions and decks,
+//     and expired sessions.
 //  2. Writes a consistent backup copy of the database (VACUUM INTO) next to it in
 //     backups/, keeping the newest BACKUPS_KEPT.
 
@@ -36,14 +36,10 @@ export function backup(db, dir, now = new Date()) {
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   const cfg = loadConfig(process.argv[2]);
-  if (!cfg.accounts?.dbPath) {
-    console.log("Accounts are not enabled in the config; nothing to do.");
-    process.exit(0);
-  }
-  const dbPath = resolve(cfg.accounts.dbPath);
+  const dbPath = resolve(cfg.dbPath);
   const db = await openDatabase(dbPath);
   const removed = cleanup(db);
-  const file = backup(db, cfg.accounts.backupDir ? resolve(cfg.accounts.backupDir) : join(dirname(dbPath), "backups"));
+  const file = backup(db, cfg.backupDir ? resolve(cfg.backupDir) : join(dirname(dbPath), "backups"));
   db.close();
   console.log(`${new Date().toISOString()} removed ${removed.users} inactive account(s), ${removed.sessions} expired session(s); backup ${file}`);
 }

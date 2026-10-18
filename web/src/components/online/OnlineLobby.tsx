@@ -13,7 +13,6 @@ import {
   FormControlLabel,
   IconButton,
   InputAdornment,
-  LinearProgress,
   MenuItem,
   Paper,
   Stack,
@@ -82,7 +81,6 @@ export default function OnlineLobby({ onError, onSignIn }: { onError: (msg: stri
   const [servers, setServers] = useState<ServerEntry[]>([]);
   const [serverId, setServerId] = useState<string>("");
   const [rooms, setRooms] = useState<RoomEntry[]>([]);
-  const [loadingRooms, setLoadingRooms] = useState(false);
   const [roomError, setRoomError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [hideStarted, setHideStartedState] = useState(true);
@@ -151,7 +149,6 @@ export default function OnlineLobby({ onError, onSignIn }: { onError: (msg: stri
 
   const refresh = useCallback(async () => {
     if (!serverId) return;
-    setLoadingRooms(true);
     try {
       let r: Response;
       try {
@@ -171,8 +168,6 @@ export default function OnlineLobby({ onError, onSignIn }: { onError: (msg: stri
       setRoomError(j.error ?? null);
     } catch {
       setRoomError("Could not load the room list.");
-    } finally {
-      setLoadingRooms(false);
     }
   }, [proxy, serverId, router]);
 
@@ -309,7 +304,6 @@ export default function OnlineLobby({ onError, onSignIn }: { onError: (msg: stri
       </Stack>
       {roomError && <Alert severity="warning">{roomError}</Alert>}
       <Paper variant="outlined" sx={{ overflow: "hidden" }}>
-        {loadingRooms && <LinearProgress sx={{ height: 2 }} />}
         <Box sx={{ overflowX: "auto" }}>
           <Table size="small">
             <TableHead>

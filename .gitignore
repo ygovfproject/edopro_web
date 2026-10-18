@@ -22,8 +22,11 @@ crash.log
 crash.*.log
 *.tfplan
 
-# Accounts database and its backups (proxy "accounts.dbPath")
+# Accounts database and its backups (api "dbPath"), and the API's local config (it holds
+# the sign-in client secrets)
 proxy/data/
+api/data/
+api/config.json
 *.db
 *.db-wal
 *.db-shm

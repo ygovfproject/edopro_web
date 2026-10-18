@@ -1,13 +1,20 @@
 #!/bin/bash
-# Installs or updates the EDOPro web proxy on the server: code, config, the systemd
-# service, and the daily accounts maintenance (inactive-account cleanup + database
-# backup). Rendered by Terraform; run as root by cloud-init on first boot and by the
-# "proxy_deploy" step of `terraform apply` afterwards. Safe to run again.
+# Installs or updates the EDOPro web services on the server:
+#   - the proxy (WebSocket bridge, room lists) in /opt/edopro-proxy, port 7000
+#   - the accounts API (sign-in with Google / Discord, cloud decks) in /opt/edopro-api,
+#     port 7001, with its SQLite database in /var/lib/edopro-api
+#   - Caddy's routing: /api/auth/* and /api/decks* to the API, everything else to the proxy
+#   - the daily accounts maintenance (inactive-account cleanup + database backup)
+# Rendered by Terraform; run as root by cloud-init on first boot and by the "proxy_deploy"
+# step of `terraform apply` afterwards. Safe to run again.
 set -euo pipefail
+shopt -s nullglob
 
 APP=/opt/edopro-proxy
-# Accounts database and its daily backups (created by systemd's StateDirectory).
-DATA=/var/lib/edopro-proxy
+API=/opt/edopro-api
+API_DATA=/var/lib/edopro-api
+# Where the accounts database lived while the proxy hosted the API.
+OLD_DATA=/var/lib/edopro-proxy
 
 # The accounts database needs node:sqlite (Node 22.13+). Servers set up earlier may
 # have an older Node 22; upgrade it from the NodeSource repository that setup added.
@@ -18,27 +25,71 @@ if ! /usr/bin/node -e 'const [a,b]=process.versions.node.split(".").map(Number);
   apt-get install -y -q nodejs
 fi
 
+# Each service runs as its own user: the proxy can't read the database or the API's secrets.
 id edoproxy >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin edoproxy
-mkdir -p "$APP/src"
-rm -f "$APP"/src/*.mjs
+id edoapi >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin edoapi
+mkdir -p "$APP/src" "$API/src"
+rm -f "$APP"/src/*.mjs "$API"/src/*.mjs
 
-%{ for name, content in files ~}
+%{ for name, content in proxy_files ~}
 echo '${content}' | base64 -d | gunzip > "$APP/${name}"
 %{ endfor ~}
+# (umask: the API's config holds the sign-in secrets.)
+(
+umask 077
+%{ for name, content in api_files ~}
+echo '${content}' | base64 -d | gunzip > "$API/${name}"
+%{ endfor ~}
+)
+
+# One-time move: the accounts database and its backups go from the proxy's state folder to
+# the API's. The old proxy is stopped first so the database is closed (and its WAL folded in).
+if [ -f "$OLD_DATA/accounts.db" ] && [ ! -e "$API_DATA/accounts.db" ]; then
+  echo "Moving the accounts database to $API_DATA"
+  systemctl stop edopro-proxy edopro-maintenance.timer 2>/dev/null || true
+  install -d -o edoapi -g edoapi -m 0700 "$API_DATA"
+  mv "$OLD_DATA"/accounts.db* "$API_DATA"/
+  if [ -d "$OLD_DATA/backups" ]; then mv "$OLD_DATA/backups" "$API_DATA/backups"; fi
+  chown -R edoapi:edoapi "$API_DATA"
+fi
 
 cat > /etc/systemd/system/edopro-proxy.service <<'UNIT'
 [Unit]
-Description=EDOPro web proxy (WebSocket bridge, room lists, accounts and cloud decks)
+Description=EDOPro web proxy (WebSocket bridge to EDOPro servers, room lists)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 User=edoproxy
 WorkingDirectory=/opt/edopro-proxy
+ExecStart=/usr/bin/node src/server.mjs config.json
+Restart=always
+RestartSec=2
+# Each player holds two sockets (browser side and EDOPro side); the default of 1024 open
+# files would run out at about 500 players.
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat > /etc/systemd/system/edopro-api.service <<'UNIT'
+[Unit]
+Description=EDOPro web accounts API (sign-in with Google / Discord, cloud decks)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=edoapi
+WorkingDirectory=/opt/edopro-api
 ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning src/server.mjs config.json
 Restart=always
 RestartSec=2
-StateDirectory=edopro-proxy
+StateDirectory=edopro-api
 StateDirectoryMode=0700
 NoNewPrivileges=true
 ProtectSystem=strict
@@ -55,10 +106,10 @@ Description=EDOPro accounts maintenance: delete accounts inactive for 90 days, b
 
 [Service]
 Type=oneshot
-User=edoproxy
-WorkingDirectory=/opt/edopro-proxy
+User=edoapi
+WorkingDirectory=/opt/edopro-api
 ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning src/maintenance.mjs config.json
-StateDirectory=edopro-proxy
+StateDirectory=edopro-api
 StateDirectoryMode=0700
 NoNewPrivileges=true
 ProtectSystem=strict
@@ -80,21 +131,63 @@ WantedBy=timers.target
 UNIT
 
 chown -R edoproxy:edoproxy "$APP"
-# The config holds no secrets, but nobody else needs to read it.
+chown -R edoapi:edoapi "$API"
+# The proxy's config holds no secrets, but nobody else needs to read it. The API's does.
 chmod 640 "$APP/config.json"
+chmod 600 "$API/config.json"
+
+# Logs hold client IP addresses (the proxy notes them per connection): keep 14 days at most,
+# as the privacy policy says.
+mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nMaxRetentionSec=14day\n' > /etc/systemd/journald.conf.d/edopro.conf.new
+if ! cmp -s /etc/systemd/journald.conf.d/edopro.conf.new /etc/systemd/journald.conf.d/edopro.conf; then
+  mv /etc/systemd/journald.conf.d/edopro.conf.new /etc/systemd/journald.conf.d/edopro.conf
+  systemctl restart systemd-journald
+else
+  rm -f /etc/systemd/journald.conf.d/edopro.conf.new
+fi
 
 systemctl daemon-reload
-systemctl enable edopro-proxy >/dev/null
+systemctl enable edopro-api edopro-proxy >/dev/null
+systemctl restart edopro-api
 systemctl restart edopro-proxy
 systemctl enable --now edopro-maintenance.timer >/dev/null
 
-# Wait for the proxy to answer, so a broken deploy fails here and not silently.
-for i in $(seq 1 15); do
-  if curl -fsS http://127.0.0.1:7000/healthz >/dev/null 2>&1; then
-    echo "edopro-proxy is up"
-    exit 0
+# Caddy: one site, two services. The hostname was picked on first boot (cloud-init).
+DOMAIN="$(cat "$APP/domain" 2>/dev/null || true)"
+if [ -n "$DOMAIN" ] && [ -d /etc/caddy ]; then
+  cat > /etc/caddy/Caddyfile.new <<CADDY
+$DOMAIN {
+	@api path /api/auth /api/auth/* /api/decks /api/decks/*
+	handle @api {
+		reverse_proxy 127.0.0.1:7001
+	}
+	handle {
+		reverse_proxy 127.0.0.1:7000
+	}
+}
+CADDY
+  if ! cmp -s /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile; then
+    caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile.new >/dev/null
+    mv /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
+    if systemctl is-active --quiet caddy; then systemctl reload caddy; fi
+    echo "Caddy routing updated"
+  else
+    rm -f /etc/caddy/Caddyfile.new
   fi
-  sleep 1
-done
-echo "edopro-proxy did not start; see: journalctl -u edopro-proxy -n 50" >&2
-exit 1
+fi
+
+# Wait for both to answer, so a broken deploy fails here and not silently.
+up() {
+  for i in $(seq 1 15); do
+    if curl -fsS "http://127.0.0.1:$1/healthz" >/dev/null 2>&1; then
+      echo "$2 is up"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "$2 did not start; see: journalctl -u $2 -n 50" >&2
+  return 1
+}
+up 7001 edopro-api
+up 7000 edopro-proxy

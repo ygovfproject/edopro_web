@@ -14,6 +14,7 @@ data "oci_core_images" "ubuntu" {
 
 locals {
   proxy_dir = "${path.module}/../../proxy"
+  api_dir   = "${path.module}/../../api"
 
   # Proxy config deployed to the server: the same EDOPro servers as config.example.json,
   # listening on localhost only (Caddy terminates HTTPS in front of it).
@@ -25,12 +26,31 @@ locals {
     maxConnectionsPerIp = 8
     maxConnections      = 1000
     servers             = jsondecode(file("${local.proxy_dir}/config.example.json")).servers
-    # Accounts and cloud decks: SQLite on the server's own disk (systemd StateDirectory),
-    # never exposed to the network. Daily backups go to /var/lib/edopro-proxy/backups.
-    accounts = { dbPath = "/var/lib/edopro-proxy/accounts.db" }
   })
 
-  # Everything the proxy needs on the server (path under /opt/edopro-proxy -> contents).
+  # Accounts API config: also localhost only, behind the same Caddy (which sends /api/auth
+  # and /api/decks to it). SQLite on the server's own disk (systemd StateDirectory), never
+  # exposed to the network; daily backups go to /var/lib/edopro-api/backups.
+  api_config_base = {
+    host           = "127.0.0.1"
+    port           = 7001
+    allowedOrigins = var.allowed_origins
+    trustProxy     = true
+    dbPath         = "/var/lib/edopro-api/accounts.db"
+  }
+  # The full config, with the sign-in providers' secrets. It only ever reaches the server
+  # over SSH (proxy_deploy below), never through cloud-init / instance metadata.
+  api_config = jsonencode(merge(local.api_config_base, {
+    publicUrl = "https://${local.hostname}"
+    oauth = {
+      google  = { clientId = var.google_client_id, clientSecret = var.google_client_secret }
+      discord = { clientId = var.discord_client_id, clientSecret = var.discord_client_secret }
+    }
+  }))
+  # First boot only: no providers yet (the deploy right after creation sets them).
+  api_config_boot = jsonencode(local.api_config_base)
+
+  # Everything each service needs on the server (path under its /opt folder -> contents).
   proxy_files = merge(
     { for f in fileset(local.proxy_dir, "src/*.mjs") : f => base64gzip(file("${local.proxy_dir}/${f}")) },
     {
@@ -38,14 +58,25 @@ locals {
       "config.json"  = base64gzip(local.proxy_config)
     },
   )
+  api_code = merge(
+    { for f in fileset(local.api_dir, "src/*.mjs") : f => base64gzip(file("${local.api_dir}/${f}")) },
+    { "package.json" = base64gzip(file("${local.api_dir}/package.json")) },
+  )
 
-  # Installs / updates the proxy, its service and the maintenance timer (see deploy.sh.tftpl).
-  # replace() drops Windows line endings (CR) in case the repo was checked out with them;
-  # bash on the server would fail on them. (.gitattributes keeps these files LF too.)
-  deploy_sh = replace(templatefile("${path.module}/deploy.sh.tftpl", { files = local.proxy_files }), "\r", "")
+  # Installs / updates both services, Caddy's routing and the maintenance timer (see
+  # deploy.sh.tftpl). replace() drops Windows line endings (CR) in case the repo was checked
+  # out with them; bash on the server would fail on them. (.gitattributes keeps these LF too.)
+  deploy_sh = replace(templatefile("${path.module}/deploy.sh.tftpl", {
+    proxy_files = local.proxy_files
+    api_files   = merge(local.api_code, { "config.json" = base64gzip(local.api_config) })
+  }), "\r", "")
+  deploy_sh_boot = replace(templatefile("${path.module}/deploy.sh.tftpl", {
+    proxy_files = local.proxy_files
+    api_files   = merge(local.api_code, { "config.json" = base64gzip(local.api_config_boot) })
+  }), "\r", "")
 
   cloud_init = replace(templatefile("${path.module}/cloud-init.yaml.tftpl", {
-    deploy_sh = base64gzip(local.deploy_sh)
+    deploy_sh = base64gzip(local.deploy_sh_boot)
     domain    = var.domain
   }), "\r", "")
 }
@@ -180,12 +211,13 @@ resource "oci_core_instance" "proxy" {
   }
 }
 
-# ---------------- proxy updates ----------------
+# ---------------- updates ----------------
 
 # Cloud-init only runs on first boot (and the instance ignores metadata changes, so it is
-# never replaced). This pushes the current proxy code, config, service and maintenance timer
-# to the running server over SSH whenever any of them change. It creates nothing in Oracle
-# Cloud: it only exists in Terraform's state.
+# never replaced). This pushes the current proxy and API code, their configs (the API's with
+# the sign-in secrets), services, Caddy's routing and the maintenance timer to the running
+# server over SSH whenever any of them change. It creates nothing in Oracle Cloud: it only
+# exists in Terraform's state.
 resource "terraform_data" "proxy_deploy" {
   triggers_replace = [sha256(local.deploy_sh), oci_core_instance.proxy.id]
 
@@ -206,8 +238,9 @@ resource "terraform_data" "proxy_deploy" {
     inline = [
       # On a brand-new server, let first-boot setup (Node.js, Caddy) finish first.
       "cloud-init status --wait >/dev/null 2>&1 || true",
-      "sudo bash /tmp/edopro-deploy.sh",
-      "rm -f /tmp/edopro-deploy.sh",
+      # The script holds the API's secrets: readable by nobody else, and gone afterwards.
+      "chmod 600 /tmp/edopro-deploy.sh",
+      "sudo bash /tmp/edopro-deploy.sh; s=$?; rm -f /tmp/edopro-deploy.sh; exit $s",
     ]
   }
 }

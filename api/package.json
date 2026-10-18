@@ -1,0 +1,13 @@
+{
+  "name": "edopro-web-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Accounts (sign-in with Google or Discord) and cloud decks for the EDOPro web client, stored in SQLite. No dependencies.",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.mjs config.json",
+    "maintenance": "node --disable-warning=ExperimentalWarning src/maintenance.mjs config.json",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs"
+  }
+}

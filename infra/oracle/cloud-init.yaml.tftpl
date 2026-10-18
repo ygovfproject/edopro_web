@@ -1,8 +1,10 @@
 #cloud-config
-# First-boot setup for the EDOPro web proxy: Node.js 22, Caddy in front for
+# First-boot setup for the EDOPro web services: Node.js 22, Caddy in front for
 # HTTPS/WebSockets, then deploy.sh (rendered from deploy.sh.tftpl) installs the
-# proxy, its systemd service and the daily accounts maintenance timer.
-# Later updates go through the same deploy.sh via `terraform apply`.
+# proxy and the accounts API, their systemd services, Caddy's routing and the daily
+# accounts maintenance timer. This first copy has no sign-in secrets: `terraform apply`
+# runs the full deploy.sh over SSH right after the server is created, and for every
+# later update.
 
 package_update: true
 packages:
@@ -39,13 +41,7 @@ write_files:
       fi
       echo "$DOMAIN" > /opt/edopro-proxy/domain
 
-      cat > /etc/caddy/Caddyfile <<CADDY
-      $DOMAIN {
-        reverse_proxy 127.0.0.1:7000
-      }
-      CADDY
-
-      # The proxy itself, its service and the maintenance timer.
+      # Both services, Caddy's routing for $DOMAIN and the maintenance timer.
       bash /opt/edopro-proxy/deploy.sh
       systemctl restart caddy
 

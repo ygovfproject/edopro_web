@@ -1,11 +1,19 @@
-# Copy to terraform.tfvars and fill in. These are identifiers, not secrets:
-# your API private key stays in %USERPROFILE%\.oci\ and is read from ~/.oci/config.
+# Copy to terraform.tfvars and fill in. terraform.tfvars is git-ignored: keep it that way,
+# the sign-in client secrets below are secrets. (Your OCI API private key stays in
+# %USERPROFILE%\.oci\ and is read from ~/.oci/config.)
 
 region           = "eu-stockholm-1"          # your home region
 compartment_ocid = "ocid1.tenancy.oc1..aaaa" # tenancy OCID = root compartment
 
 # Sites allowed to use the proxy (your deployed web app + local dev)
 allowed_origins = ["https://your-site.example.com", "http://localhost:*"]
+
+# Sign-in for the accounts API. Register the `oauth_redirect_uris` output (after the first
+# apply) at each provider. A provider left empty isn't offered.
+# google_client_id      = "1234567890-abc.apps.googleusercontent.com"
+# google_client_secret  = "GOCSPX-..."
+# discord_client_id     = "123456789012345678"
+# discord_client_secret = "..."
 
 # Optional
 # ssh_public_key_path       = "~/.ssh/id_ed25519.pub"

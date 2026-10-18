@@ -4,7 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { loadConfig, rememberServerVersion, type AppConfig } from "@/lib/data/config";
 import { Resources } from "@/lib/data/resources";
 import { cloudDeckToStored, type StoredDeck } from "@/lib/data/decks";
-import { CloudApi, CloudError, type CloudDeck, type CloudUser } from "@/lib/data/cloud";
+import { CloudApi, CloudError, PROVIDER_NAMES, takeAuthResult, type CloudDeck, type CloudUser } from "@/lib/data/cloud";
 import { DuelClient, webSocketTransport, type ChainMode } from "@/lib/game/client";
 
 export interface Settings {
@@ -62,7 +62,7 @@ interface AppState {
   settings: Settings;
   updateSettings(patch: Partial<Settings>): void;
 
-  /** The accounts API on the proxy (null until the config is loaded). */
+  /** The accounts API (null until the config is loaded). */
   cloud: CloudApi | null;
   /** The signed-in user, or null for a guest. */
   user: CloudUser | null;
@@ -70,8 +70,12 @@ interface AppState {
   authReady: boolean;
   /** The name shown to other players: the username, or the guest name. */
   playerName: string;
+  /** Sets the signed-in user (after signing in, renaming, linking...). */
   signedIn(user: CloudUser): void;
   signOut(): Promise<void>;
+  /** How the last sign-in or link that came back to this page went (shown once). */
+  authNotice: { severity: "success" | "error"; text: string } | null;
+  clearAuthNotice(): void;
 
   /** The signed-in user's decks (from the server; nothing is kept in this browser). */
   decks: StoredDeck[];
@@ -81,7 +85,15 @@ interface AppState {
   /** Uploads a deck; `ydk` is the original .ydk text. */
   uploadDeck(name: string, ydk: string): Promise<StoredDeck>;
   renameDeck(id: string, name: string): Promise<void>;
+  /** Saves new contents (and name) for a deck. */
+  saveDeck(id: string, name: string, ydk: string): Promise<void>;
   deleteDeck(id: string): Promise<void>;
+  /**
+   * Something with unsaved changes (the deck editor) can ask before the user leaves it:
+   * resolves false to stay. Call confirmLeave() before switching away.
+   */
+  setLeaveGuard(guard: (() => Promise<boolean>) | null): void;
+  confirmLeave(): Promise<boolean>;
 
   client: DuelClient | null;
   /** Creates a fresh client bound to an EDOPro server (through the proxy). */
@@ -99,6 +111,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [user, setUser] = useState<CloudUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [authNotice, setAuthNotice] = useState<AppState["authNotice"]>(null);
+  const clearAuthNotice = useCallback(() => setAuthNotice(null), []);
   const [cloudDecks, setCloudDecks] = useState<CloudDeck[]>([]);
   const [deckLimit, setDeckLimit] = useState(10);
   const [decksLoading, setDecksLoading] = useState(false);
@@ -139,7 +153,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   /* ---------- account ---------- */
 
-  const cloud = useMemo(() => (config?.proxyUrl ? new CloudApi(config.proxyUrl) : null), [config?.proxyUrl]);
+  const cloud = useMemo(() => (config?.apiUrl ? new CloudApi(config.apiUrl) : null), [config?.apiUrl]);
 
   const forgetUser = useCallback(() => {
     setUser(null);
@@ -171,25 +185,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [cloud, guard]);
 
-  // Resume a saved session.
+  // Finish a sign-in that just came back to this page (Google / Discord), or resume a
+  // saved session.
   useEffect(() => {
     if (!cloud) return;
-    if (!cloud.signedIn) {
-      setAuthReady(true);
-      return;
-    }
+    const result = takeAuthResult();
+    if (result && "error" in result) setAuthNotice({ severity: "error", text: result.error });
+    if (result && "linked" in result) setAuthNotice({ severity: "success", text: `${PROVIDER_NAMES[result.linked]} is linked to your account.` });
     let gone = false;
-    cloud
-      .me()
-      .then((u) => {
-        if (gone) return;
+    (async () => {
+      try {
+        let u: CloudUser | null = null;
+        if (result && "code" in result) {
+          try {
+            u = await cloud.exchange(result.code);
+          } catch (e) {
+            setAuthNotice({ severity: "error", text: e instanceof CloudError ? e.message : "Sign-in failed." });
+          }
+        }
+        if (!u && cloud.signedIn) u = await cloud.me();
+        if (gone || !u) return;
         setUser(u);
         refreshDecks().catch(() => {});
-      })
-      .catch(() => {
+      } catch {
         /* signed out, expired, or the server is unreachable: continue as a guest */
-      })
-      .finally(() => !gone && setAuthReady(true));
+      } finally {
+        if (!gone) setAuthReady(true);
+      }
+    })();
     return () => {
       gone = true;
     };
@@ -237,6 +260,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [cloud, cloudDecks, guard],
   );
+
+  const saveDeck = useCallback(
+    async (id: string, name: string, ydk: string) => {
+      if (!cloud) throw new CloudError(0, "Not connected.");
+      const d = await guard(() => cloud.updateDeck(id, name, ydk));
+      setCloudDecks((prev) => prev.map((x) => (x.id === id ? d : x)));
+    },
+    [cloud, guard],
+  );
+
+  const leaveGuard = useRef<(() => Promise<boolean>) | null>(null);
+  const setLeaveGuard = useCallback((g: (() => Promise<boolean>) | null) => {
+    leaveGuard.current = g;
+  }, []);
+  const confirmLeave = useCallback(async () => (leaveGuard.current ? leaveGuard.current() : true), []);
 
   const deleteDeck = useCallback(
     async (id: string) => {
@@ -294,13 +332,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       playerName,
       signedIn,
       signOut,
+      authNotice,
+      clearAuthNotice,
       decks,
       deckLimit,
       decksLoading,
       refreshDecks,
       uploadDeck,
       renameDeck,
+      saveDeck,
       deleteDeck,
+      setLeaveGuard,
+      confirmLeave,
       client,
       openClient,
       closeClient,
@@ -318,13 +361,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       playerName,
       signedIn,
       signOut,
+      authNotice,
+      clearAuthNotice,
       decks,
       deckLimit,
       decksLoading,
       refreshDecks,
       uploadDeck,
       renameDeck,
+      saveDeck,
       deleteDeck,
+      setLeaveGuard,
+      confirmLeave,
       client,
       openClient,
       closeClient,

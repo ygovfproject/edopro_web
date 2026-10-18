@@ -41,6 +41,28 @@ export function isBoardPrompt(p: Prompt | null) {
   return t === OcgMessageType.SELECT_IDLECMD || t === OcgMessageType.SELECT_BATTLECMD || t === OcgMessageType.SELECT_PLACE || t === OcgMessageType.SELECT_DISFIELD;
 }
 
+/**
+ * The "No" / "Cancel" / "Don't activate" answer of a prompt, or null if it has none (a
+ * right-click gives it, like clicking that button).
+ */
+export function cancelAnswer(msg: ServerMessage): ReturnType<typeof respond.yesNo> | null {
+  switch (msg.type) {
+    case OcgMessageType.SELECT_YESNO:
+    case OcgMessageType.SELECT_EFFECTYN:
+      return respond.yesNo(false);
+    case OcgMessageType.SELECT_CARD:
+    case OcgMessageType.SELECT_TRIBUTE:
+      return msg.can_cancel ? respond.cards(null) : null;
+    case OcgMessageType.SELECT_UNSELECT_CARD:
+      // With "Finish" available, the same answer means finishing, not cancelling.
+      return msg.can_cancel && !msg.can_finish ? respond.unselect(null) : null;
+    case OcgMessageType.SELECT_CHAIN:
+      return msg.forced ? null : respond.chain(null);
+    default:
+      return null;
+  }
+}
+
 export function hintText(res: Resources, prompt: Prompt, fallbackSys: number) {
   return prompt.hint ? res.desc(prompt.hint) : res.sys(fallbackSys);
 }

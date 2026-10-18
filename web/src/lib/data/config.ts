@@ -5,6 +5,8 @@ import type { ClientVersion } from "../protocol/packets";
 export interface AppConfig {
   /** Base URL of the WebSocket/room-list proxy, e.g. "https://proxy.example.com". */
   proxyUrl: string;
+  /** Base URL of the accounts / cloud-deck API. On the server it shares the proxy's address. */
+  apiUrl: string;
   /** Card image URL template. "{code}" is replaced with the card passcode. */
   cardImageUrl: string;
   /** Optional card back image. When empty a drawn card back is used. */
@@ -37,6 +39,8 @@ function list(v: string | undefined): string[] {
  */
 export const DEFAULT_CONFIG: AppConfig = {
   proxyUrl: process.env.NEXT_PUBLIC_PROXY_URL || "http://localhost:7000",
+  // Unset: the proxy's address (on the server, Caddy sends /api/auth and /api/decks to the API).
+  apiUrl: process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_PROXY_URL || "http://localhost:7001",
   cardImageUrl: process.env.NEXT_PUBLIC_CARD_IMAGE_URL || "https://images.ygoprodeck.com/images/cards/{code}.jpg",
   cardBackUrl: process.env.NEXT_PUBLIC_CARD_BACK_URL || "",
   databases: list(process.env.NEXT_PUBLIC_DATABASES || "github:ProjectIgnis/BabelCDB"),

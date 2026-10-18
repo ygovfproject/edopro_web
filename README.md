@@ -15,6 +15,10 @@ Play EDOPro online duels in the browser, without installing the game client.
         │ proxy/ (Node, 0 deps)    │──────────────────────────────────────────────────┘
         │ WS⇄TCP bridge + room list│
         └──────────────────────────┘
+        ┌──────────────────────────┐      sign-in: Google / Discord (OAuth)
+        │ api/ (Node, 0 deps)      │──────────────────────────────────────────
+        │ accounts + cloud decks   │      SQLite on the server's disk
+        └──────────────────────────┘
 ```
 
 - **web/**: the client. It speaks the EDOPro network protocol itself, keeps the board
@@ -23,6 +27,9 @@ Play EDOPro online duels in the browser, without installing the game client.
   WebSocket to the EDOPro server's TCP port, byte for byte. It also relays the room list,
   because Multirole's list endpoint doesn't send CORS headers. It only connects to servers
   listed in its config, so it isn't an open proxy.
+- **api/**: accounts (sign-in with Google or Discord) and cloud decks, a separate service
+  with its own SQLite database. On the server, Caddy sends `/api/auth/*` and `/api/decks*`
+  to it and everything else to the proxy, so both share one address.
 
 ## Quick start
 
@@ -32,6 +39,7 @@ You need **3 things running**:
 | ----------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | `proxy/`    | Browsers can't open TCP connections to EDOPro servers. The proxy does it for them. | `cd proxy` → `copy config.example.json config.json` → `npm start` (port 7000)             |
 | `web/`      | The game itself (the page you open).                                               | `cd web` → `copy .env.example .env` → `npm install` → `npm run dev` (port 3000)            |
+| `api/`      | Optional: accounts and cloud decks. Without it everyone is a guest.                | `cd api` → `copy config.example.json config.json` (add OAuth apps) → `npm start` (port 7001) |
 | Card images | Loaded from 3rd party server by default.                                           | Nothing to run. Change `NEXT_PUBLIC_CARD_IMAGE_URL` in `web/.env` to use your own server. |
 
 Then open http://localhost:3000, set your name, upload a `.ydk` in **Decks**, and go to **Online**.
@@ -147,29 +155,52 @@ async headers() {
   browsers block `ws://` from `https://` pages. Set `allowedOrigins` to your site's origin.
   Set `trustProxy: true` if it sits behind a reverse proxy, so the per-IP limit uses the
   real client IP.
+- **API**: `node src/server.mjs config.json` in `api/` (Node 22.13+, for `node:sqlite`),
+  behind the same TLS proxy; route `/api/auth/*` and `/api/decks*` to it (see
+  `infra/oracle/deploy.sh.tftpl` for the Caddy config). Set `publicUrl` to the address
+  the browser uses, and `allowedOrigins` like the proxy's.
 
 ## Accounts and cloud decks
 
 Without an account you are a guest (named `edopro_web_` plus 6 random characters) and can
 only watch duels in progress. Signing in lets you host and join duels; your username is your
 duelist name, and your decks (up to 10) are kept on the server, not in the browser, so they
-are the same on every device. The API is part of the proxy (`proxy/src/accounts.mjs`) and is
-on when the proxy config has `"accounts": { "dbPath": "data/accounts.db" }`; without it,
+are the same on every device. Accounts are a separate service (`api/`); without it running,
 everyone is a guest.
 
+- **Sign-in**: with Google or Discord (OAuth 2.0 authorization code flow, run on the API
+  server; the client secrets never reach the browser). The provider only tells us an id
+  for the person's account (Google: scope `openid`; Discord: `identify`): no e-mail, name
+  or picture is asked for or stored. That id is kept in the `identities` table as
+  (provider, external id) → our own user id, and everything else works with our user id
+  only. One account can have both a Google and a Discord sign-in (link the second one from
+  Settings while signed in); a provider account can belong to one account here only.
+  There are no passwords.
+- **Flow**: the site sends the browser to `/api/auth/<provider>/start?return=<page>`
+  (only pages on `allowedOrigins` can be returned to); the API redirects to the provider
+  with a random, single-use `state` (valid 10 minutes); the provider sends the browser to
+  `/api/auth/<provider>/callback`, where the API trades the `code` for the provider's user
+  id. The browser then goes back to the page with `#auth=<one-time code>` in the URL
+  fragment (never sent to any server; the page removes it at once), and the page trades
+  that code (single-use, valid 1 minute) for a session at `POST /api/auth/exchange`. So
+  the session token never appears in a URL. Errors come back as `#auth_error=<text>`.
+- **New accounts** are named `Player`; the duelist name can be changed **once every 24
+  hours** (3–19 characters: letters, digits, `_ . -`). Names don't have to be unique:
+  accounts are told apart by their id, never by name.
 - **Storage**: one SQLite file (Node's built-in `node:sqlite`, no extra packages) with
-  tables `users`, `sessions` and `decks`. Schema migrations run on startup
-  (`proxy/src/db.mjs`). The database is a file on the server, never reachable from the
+  tables `users`, `identities`, `sessions` and `decks`. Schema migrations run on startup
+  (`api/src/db.mjs`). The database is a file on the server, never reachable from the
   network. Decks keep the `.ydk` exactly as uploaded (max 100 KiB each).
-- **Accounts**: a unique username (3–19 characters: letters, digits, `_ . -`, compared
-  case-insensitively) and a password (8–128 characters), hashed with scrypt. There is no
-  email, so **a forgotten password can't be recovered**; the sign-up form says so. Players
-  can delete their own account (with their password).
+- **Accounts from the password era**: migration 2 drops the password column. Those
+  accounts keep their decks and any session still open in a browser; linking Google or
+  Discord from that session keeps them reachable. Otherwise they can't be signed in to
+  again and are removed by the 90-day cleanup (or by hand).
 - **Sessions**: a random token sent as `Authorization: Bearer …` (the site and the API are
   on different domains, where browsers block cookies). The database only stores a SHA-256 of
   each token. Sessions expire 30 days after their last use; at most 20 per user (the least
-  recently used are dropped); signing out deletes the session.
-- **Limits** (429 with `Retry-After` when exceeded), counted in memory by the proxy:
+  recently used are dropped); signing out deletes the session. Players can delete their
+  own account by typing their duelist name.
+- **Limits** (429 with `Retry-After` when exceeded), counted in memory by the API:
 
   | What | Limit |
   |---|---|
@@ -177,44 +208,63 @@ everyone is a guest.
   | Any request, not signed in | 60 / minute per IP |
   | Listing decks | 30 / minute per user |
   | Saving, updating, deleting decks | 10 / minute per user |
-  | Login attempts | 5 / 15 minutes per IP |
-  | Failed logins to one account | 10 / 15 minutes per username (from any IP) |
-  | Password checks when deleting the account | 5 / 15 minutes per user |
+  | Sign-in / link starts and provider callbacks | 20 / minute per IP |
+  | Trading a sign-in code for a session | 20 / minute per IP |
   | New accounts | 5 / hour per IP |
+  | Rename, unlink, delete account | 10 / minute per user (and one rename per 24 hours) |
 
-  "Per IP" counts an IPv6 client's whole /64 as one address. The per-username limit means
-  someone guessing a password can make that account wait up to 15 minutes to sign in;
-  existing sessions keep working. At most 4 password hashes are computed at once; beyond
-  that the API answers 503 ("busy, try again"), so a login flood can't starve the duels.
-
-  Other protections: request size caps (4 KiB for sign-in, ~200 KiB for decks; 413), a
-  30-second request timeout, input validation, parameterised SQL only, the same response
-  time and error for unknown users and wrong passwords, another user's deck answers like a
-  missing one, and the 10-deck limit is enforced inside a write transaction plus a
-  database trigger, so parallel requests can't exceed it. Malformed requests get 400 and
-  never stop the service.
+  "Per IP" counts an IPv6 client's whole /64 as one address. Other protections: request
+  size caps (4 KiB for account requests, ~200 KiB for decks; 413), a 30-second request
+  timeout, input validation, parameterised SQL only, at most 10,000 sign-ins in progress
+  held in memory, another user's deck answers like a missing one, and the 10-deck limit is
+  enforced inside a write transaction plus a database trigger, so parallel requests can't
+  exceed it. Malformed requests get 400 and never stop the service.
 - **Inactive accounts**: every sign-in and signed-in request counts as activity. **Accounts
-  with no activity for 90 days are deleted automatically, with their decks and sessions.**
-  `npm run maintenance` (`proxy/src/maintenance.mjs`) does that, deletes expired sessions
-  and writes a backup copy of the database to `backups/` next to it, keeping the newest 7.
-  On the Oracle server a systemd timer runs it daily (see `infra/oracle`). **Backups are
-  daily copies kept for 7 days, so a deleted account (by its owner or by the 90-day
-  cleanup) can remain in a backup for up to 7 more days**, after which the last copy
+  with no activity for 90 days are deleted automatically, with their sign-ins, decks and
+  sessions.** `npm run maintenance` (`api/src/maintenance.mjs`) does that, deletes expired
+  sessions and writes a backup copy of the database to `backups/` next to it, keeping the
+  newest 7. On the Oracle server a systemd timer runs it daily (see `infra/oracle`).
+  **Backups are daily copies kept for 7 days, so a deleted account (by its owner or by the
+  90-day cleanup) can remain in a backup for up to 7 more days**, after which the last copy
   holding it is removed.
 
-API (JSON; all paths need a session except register and login):
+API (JSON; "session" = `Authorization: Bearer <token>`):
 
 ```
-POST   /api/auth/register  {username, password}  -> 201 {token, user}
-POST   /api/auth/login     {username, password}  -> 200 {token, user}
-POST   /api/auth/logout                          -> 204
-GET    /api/auth/me                              -> 200 {user}
-DELETE /api/auth/account   {password}            -> 204   (deletes the account and its decks)
-GET    /api/decks                                -> 200 {decks: [{id, name, ydk, createdAt, updatedAt}], limit}
-POST   /api/decks          {name, ydk}           -> 201 {deck}   (409 at 10 decks)
-PUT    /api/decks/:id      {name, ydk}           -> 200 {deck}
-DELETE /api/decks/:id                            -> 204
+GET    /api/auth/providers                    -> 200 {providers: ["google", "discord"]}
+GET    /api/auth/:provider/start?return=URL   -> 302 to the provider
+GET    /api/auth/:provider/callback           -> 302 to URL#auth=CODE | #linked=PROVIDER | #auth_error=TEXT
+POST   /api/auth/exchange     {code}          -> 200 {token, user}
+POST   /api/auth/:provider/link {return}      -> 200 {url}   (session; open url to link that provider)
+GET    /api/auth/me                           -> 200 {user: {username, createdAt, renameAfter, providers}}
+PATCH  /api/auth/me           {username}      -> 200 {user}  (429 within 24 h of the last rename)
+DELETE /api/auth/identities/:provider         -> 200 {user}  (409 if it's the only sign-in)
+POST   /api/auth/logout                       -> 204
+DELETE /api/auth/account      {username}      -> 204   (deletes the account and its decks)
+GET    /api/decks                             -> 200 {decks: [{id, name, ydk, createdAt, updatedAt}], limit}
+POST   /api/decks             {name, ydk}     -> 201 {deck}   (409 at 10 decks)
+PUT    /api/decks/:id         {name, ydk}     -> 200 {deck}
+DELETE /api/decks/:id                         -> 204
 ```
+
+### Setting up the sign-in providers
+
+1. **Google**: Google Cloud console → *APIs & Services* → *OAuth consent screen*
+   (External; no scopes needed beyond the default `openid`) → *Credentials* → *Create
+   credentials* → *OAuth client ID* → *Web application*. Add the redirect URI
+   `https://<api address>/api/auth/google/callback`.
+2. **Discord**: Developer Portal → *New Application* → *OAuth2*: copy the client ID and
+   reset/copy the client secret; add the redirect
+   `https://<api address>/api/auth/discord/callback`.
+3. Put the IDs and secrets in the API's config (`oauth.google`, `oauth.discord`), or on
+   the Oracle server in `infra/oracle/terraform.tfvars` (`google_client_id`, ...); the
+   `oauth_redirect_uris` output prints the exact URIs. Secrets stay out of the repository
+   (`terraform.tfvars` and `api/config.json` are git-ignored).
+
+For local development the API's `publicUrl` is `http://localhost:7001`; Google and
+Discord both accept `http://localhost` redirect URIs, so register
+`http://localhost:7001/api/auth/<provider>/callback` too, and set
+`NEXT_PUBLIC_API_URL=http://localhost:7001` in `web/.env`.
 
 ## Things to know
 
@@ -236,11 +286,15 @@ DELETE /api/decks/:id                            -> 204
 ```
 proxy/src/server.mjs        HTTP + WebSocket server, room-list relay
 proxy/src/websocket.mjs     minimal RFC 6455 implementation (binary frames)
-proxy/src/accounts.mjs      accounts and cloud decks API
-proxy/src/db.mjs            SQLite database and schema migrations
-proxy/src/ratelimit.mjs     rate limits
-proxy/src/maintenance.mjs   daily cleanup of inactive accounts + database backup
 proxy/test/                 node --test suite (npm test)
+
+api/src/server.mjs          accounts API HTTP server (CORS, client IP)
+api/src/accounts.mjs        sign-in, identities, usernames, sessions, cloud decks
+api/src/oauth.mjs           Google / Discord: code -> provider user id
+api/src/db.mjs              SQLite database and schema migrations
+api/src/ratelimit.mjs       rate limits
+api/src/maintenance.mjs     daily cleanup of inactive accounts + database backup
+api/test/                   node --test suite with fake Google / Discord (npm test)
 
 web/src/lib/protocol/       EDOPro packets, HostInfo, game messages, queries, responses, banlists, .ydk
 web/src/lib/ocg/            message parsers vendored from ocgcore-wasm (MIT), see its README
@@ -255,13 +309,15 @@ web/src/components/         UI (lobby, room, duel board, prompt dialogs, deck ma
 
 - The proxy has a `node --test` suite (`npm test`): WebSocket framing including
   64 KiB+ frames, room list relay with CORS, per-IP limits, unknown servers, and malformed
-  URLs that must not crash the service; and for
-  accounts: registration, login, logout, session expiry and limits, input validation,
-  deck create/update/delete with the `.ydk` kept byte for byte, the 100 KiB and 10-deck
-  limits (also with 15 parallel saves), access to another user's decks, every rate limit
-  (including per-username and IPv6 /64 grouping), oversized bodies with and without
-  `Content-Length`, the cap on concurrent password hashing, forged `X-Forwarded-For`
-  headers, the 90-day cleanup and backups.
+  URLs that must not crash the service.
+- The API has its own suite (`cd api && npm test`), against fake Google and Discord
+  endpoints: the whole sign-in flow for both, single-use and expiring states and codes,
+  allowed return pages only, cancelled / refused / unreachable providers, Google ID tokens
+  for another app, issuer or expired, linking and its conflicts, unlinking, the daily
+  rename, sessions, account deletion, decks (byte-for-byte `.ydk`, 100 KiB and 10-deck
+  limits also with 15 parallel saves, other users' decks), rate limits with forged
+  `X-Forwarded-For`, oversized bodies, the migration of a password-era database (decks,
+  sessions and linking kept), the 90-day cleanup and backups.
 - The protocol, board model and action mapping were run headless against a test server
   using the **real ygopro-core and Project Ignis card scripts**, through this proxy. That
   test server re-implements Multirole's room flow, message filtering and query refreshes.

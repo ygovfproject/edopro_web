@@ -23,7 +23,7 @@ import {
 import FlagIcon from "@mui/icons-material/Flag";
 import { useApp, useClientState } from "../AppContext";
 import Board, { HandRow, type ZoneGlow } from "./Board";
-import PromptDialog, { hintText, isBoardPrompt } from "./Prompts";
+import PromptDialog, { cancelAnswer, hintText, isBoardPrompt } from "./Prompts";
 import FieldDialog, { FieldWindow } from "./FieldDialog";
 import CardDetail from "../CardDetail";
 import ChatBox from "../ChatBox";
@@ -286,6 +286,22 @@ export default function DuelView({
   const names = { [me]: teamNames(myTeam) || "You", [opp]: teamNames(1 - myTeam) || "Opponent" } as Record<number, string>;
 
   const showPrompt = prompt && !isBoardPrompt(prompt) && !onBoard && minimized !== prompt.id;
+
+  // Right-click = the shown choice's "No" / "Cancel" / "Don't activate" (when it has one).
+  const cancelWithRightClick = useMemo(() => {
+    if (!prompt) return null;
+    if (onBoard && boardSel) return boardSel.canCancel ? (boardSel.kind === "unselect" ? respond.unselect(null) : respond.cards(null)) : null;
+    return showPrompt ? cancelAnswer(prompt.msg) : null;
+  }, [prompt, onBoard, boardSel, showPrompt]);
+  useEffect(() => {
+    if (!cancelWithRightClick) return;
+    const onMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      client.respond(cancelWithRightClick);
+    };
+    window.addEventListener("contextmenu", onMenu);
+    return () => window.removeEventListener("contextmenu", onMenu);
+  }, [cancelWithRightClick, client]);
   const hint = (() => {
     if (!msg) return duel.waiting ? "Waiting for opponent…" : "";
     if (msg.type === OcgMessageType.SELECT_IDLECMD) return "Your move: click a highlighted card, or choose a phase.";

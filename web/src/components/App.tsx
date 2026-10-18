@@ -30,7 +30,7 @@ import CodeIcon from "@mui/icons-material/Code";
 import LoginIcon from "@mui/icons-material/Login";
 import SettingsIcon from "@mui/icons-material/Settings";
 import { AppProvider, useApp, useClientState } from "./AppContext";
-import { AuthDialog, DeleteAccountDialog } from "./account/AccountDialogs";
+import { AccountSection, AuthDialog } from "./account/AccountDialogs";
 import DeckManager from "./decks/DeckManager";
 import OnlineLobby from "./online/OnlineLobby";
 import RoomView from "./room/RoomView";
@@ -91,7 +91,7 @@ function clearSession() {
 const DUEL_STATUSES = new Set(["rps", "rps-wait", "choose-order", "order-wait", "dueling", "siding", "side-wait", "rematch", "rematch-wait"]);
 
 function Shell() {
-  const { loading, loadErrors, client, closeClient, openClient, config, user, authReady, playerName } = useApp();
+  const { loading, loadErrors, client, closeClient, openClient, config, user, authReady, playerName, authNotice, clearAuthNotice, confirmLeave } = useApp();
   useClientState(client);
   const [tab, setTab] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -162,7 +162,15 @@ function Shell() {
           <Typography variant="h6" sx={{ fontWeight: 800, letterSpacing: 0.3 }}>
             EDOPro Web
           </Typography>
-          <Tabs value={user ? tab : 0} onChange={(_, v) => setTab(v)} sx={{ flex: 1 }}>
+          <Tabs
+            value={user ? tab : 0}
+            // Leaving the deck editor with unsaved changes asks first.
+            onChange={(_, v) => {
+              if (v === tab) return;
+              confirmLeave().then((ok) => ok && setTab(v));
+            }}
+            sx={{ flex: 1 }}
+          >
             <Tab label="Online" />
             {user && <Tab label="Decks" />}
           </Tabs>
@@ -171,7 +179,16 @@ function Shell() {
               Sign in
             </Button>
           )}
-          <Tooltip title={user ? "Signed in" : "Guest: sign in to duel"}>
+          {/* While the name can be changed (no 24-hour wait running), say where. */}
+          <Tooltip
+            title={
+              !user
+                ? "Guest: sign in to duel"
+                : !user.renameAfter || Date.parse(user.renameAfter) <= Date.now()
+                  ? "You can change username in settings"
+                  : "Signed in"
+            }
+          >
             <Typography variant="body2" color="text.secondary" sx={{ display: { xs: "none", sm: "block" } }}>
               {playerName}
             </Typography>
@@ -183,7 +200,8 @@ function Shell() {
           </Tooltip>
         </Toolbar>
       </AppBar>
-      <Container maxWidth="lg" sx={{ py: 3 }}>
+      {/* The deck editor uses the whole width, like EDOPro's. */}
+      <Container maxWidth={tab === 1 && user ? false : "lg"} sx={{ py: tab === 1 && user ? 2 : 3 }}>
         {loadErrors.length > 0 && (
           <Alert severity="warning" sx={{ mb: 2 }}>
             Some resources could not be loaded. Check the URLs in <code>web/.env</code>.
@@ -207,6 +225,12 @@ function Shell() {
           </Button>
         </Stack>
       </Backdrop>
+      {/* How a sign-in or link that just came back to this page went. */}
+      <Snackbar open={!!authNotice} autoHideDuration={8000} onClose={clearAuthNotice} anchorOrigin={{ vertical: "bottom", horizontal: "center" }}>
+        <Alert severity={authNotice?.severity ?? "info"} onClose={clearAuthNotice} variant="filled">
+          {authNotice?.text}
+        </Alert>
+      </Snackbar>
       <Snackbar open={!!toast} autoHideDuration={6000} onClose={() => setToast(null)} anchorOrigin={{ vertical: "bottom", horizontal: "center" }}>
         <Alert severity="error" onClose={() => setToast(null)} variant="filled">
           {toast}
@@ -217,8 +241,7 @@ function Shell() {
 }
 
 function SettingsDialog({ open, onClose, onSignIn }: { open: boolean; onClose: () => void; onSignIn: () => void }) {
-  const { settings, updateSettings, config, res, user, playerName, signOut } = useApp();
-  const [deleteOpen, setDeleteOpen] = useState(false);
+  const { settings, updateSettings, config, res, user, playerName } = useApp();
   return (
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="xs">
       <DialogTitle>Settings</DialogTitle>
@@ -228,20 +251,13 @@ function SettingsDialog({ open, onClose, onSignIn }: { open: boolean; onClose: (
             <Typography variant="overline" color="text.secondary">
               {user ? "Account" : "Guest"}
             </Typography>
-            <Typography>
-              Duelist name: <b>{playerName}</b>
-            </Typography>
             {user ? (
-              <Stack direction="row" spacing={1} sx={{ mt: 1, alignItems: "center" }}>
-                <Button size="small" variant="outlined" onClick={() => signOut()}>
-                  Sign out
-                </Button>
-                <Button size="small" color="error" onClick={() => setDeleteOpen(true)}>
-                  Delete account
-                </Button>
-              </Stack>
+              <AccountSection />
             ) : (
               <>
+                <Typography>
+                  Duelist name: <b>{playerName}</b>
+                </Typography>
                 <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
                   Guests can watch duels. Sign in to host or join duels and to keep decks.
                 </Typography>
@@ -302,7 +318,6 @@ function SettingsDialog({ open, onClose, onSignIn }: { open: boolean; onClose: (
           Close
         </Button>
       </DialogActions>
-      <DeleteAccountDialog open={deleteOpen} onClose={() => setDeleteOpen(false)} onDeleted={() => setDeleteOpen(false)} />
     </Dialog>
   );
 }

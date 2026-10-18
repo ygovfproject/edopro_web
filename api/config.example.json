@@ -1,0 +1,12 @@
+{
+  "host": "127.0.0.1",
+  "port": 7001,
+  "allowedOrigins": ["http://localhost:*", "http://127.0.0.1:*"],
+  "trustProxy": false,
+  "publicUrl": "http://localhost:7001",
+  "dbPath": "data/accounts.db",
+  "oauth": {
+    "google": { "clientId": "", "clientSecret": "" },
+    "discord": { "clientId": "", "clientSecret": "" }
+  }
+}

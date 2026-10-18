@@ -11,8 +11,8 @@
 // Only servers listed in the config can be reached, so this is not an open
 // proxy.
 //
-// Optionally (config "accounts"), it also hosts the accounts and cloud-deck API
-// (accounts.mjs), backed by a SQLite file on this server.
+// Accounts and cloud decks are a separate service (../api); on the server, Caddy sends
+// /api/auth/* and /api/decks* there and everything else here.
 
 import http from "node:http";
 import https from "node:https";
@@ -21,8 +21,6 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { handshake, WebSocketConnection } from "./websocket.mjs";
-import { createAccounts } from "./accounts.mjs";
-import { openDatabase } from "./db.mjs";
 
 const DEFAULTS = {
   host: "0.0.0.0",
@@ -33,8 +31,6 @@ const DEFAULTS = {
   maxConnections: 1000,
   roomListCacheMs: 2000,
   servers: [],
-  // { "dbPath": "data/accounts.db" } enables accounts and cloud decks.
-  accounts: null,
 };
 
 export function loadConfig(path) {
@@ -60,11 +56,8 @@ function log(...args) {
   console.log(new Date().toISOString(), ...args);
 }
 
-/**
- * Creates the HTTP server. `accounts` is the accounts API (createAccounts), or null to
- * run without accounts.
- */
-export function createProxy(cfg, accounts = null) {
+/** Creates the HTTP server. */
+export function createProxy(cfg) {
   const servers = new Map(cfg.servers.map((s) => [s.id, s]));
   const perIp = new Map();
   let total = 0;
@@ -157,21 +150,16 @@ export function createProxy(cfg, accounts = null) {
   async function handleRequest(req, res) {
     const url = parseUrl(req.url);
     if (!url) return sendJson(req, res, 400, { error: "Bad request" });
-    const api = !!accounts && accounts.owns(url.pathname);
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
         ...corsHeaders(req),
-        "Access-Control-Allow-Methods": api ? "GET, POST, PUT, DELETE" : "GET",
-        ...(api ? { "Access-Control-Allow-Headers": "Authorization, Content-Type" } : {}),
+        "Access-Control-Allow-Methods": "GET",
         "Access-Control-Max-Age": "600",
       });
       return res.end();
     }
     if (req.headers.origin && !originAllowed(req.headers.origin)) {
       log(`request from origin ${req.headers.origin} is not in allowedOrigins; the browser will block it`);
-    }
-    if (api) {
-      return accounts.handle(req, res, url, { ip: clientIp(req), send: (status, body, headers) => sendJson(req, res, status, body, headers) });
     }
     if (req.method !== "GET") return sendJson(req, res, 405, { error: "Method not allowed" });
     if (url.pathname === "/healthz") return sendJson(req, res, 200, { ok: true, connections: total });
@@ -294,19 +282,14 @@ function decode(s) {
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   const cfg = loadConfig(process.argv[2]);
-  let accounts = null;
-  if (cfg.accounts?.dbPath) {
-    const db = await openDatabase(resolve(cfg.accounts.dbPath));
-    accounts = createAccounts(db);
-  }
-  const server = createProxy(cfg, accounts);
+  const server = createProxy(cfg);
   // Startup failures (port in use, ...) stop the process so systemd reports them.
   server.on("error", (e) => {
     log("server error:", e?.code ?? e?.message);
     process.exit(1);
   });
   server.listen(cfg.port, cfg.host, () => {
-    log(`EDOPro web proxy listening on ${cfg.host}:${cfg.port}${accounts ? " (accounts enabled)" : ""}`);
+    log(`EDOPro web proxy listening on ${cfg.host}:${cfg.port}`);
     for (const s of cfg.servers) log(`  server "${s.id}" -> ${s.host}:${s.port}`);
     // Once running, log stray errors instead of exiting: a restart would drop every live
     // duel and reset the in-memory rate limits.

@@ -1,4 +1,4 @@
-// In-memory rate limiting. The proxy runs as a single process, so counters kept in
+// In-memory rate limiting. The API runs as a single process, so counters kept in
 // memory are exact; they reset when the service restarts.
 
 /**
@@ -52,10 +52,10 @@ export const LIMITS = {
   ip: { limit: 60, windowMs: 60_000 }, // any request without a valid session, per IP
   list: { limit: 30, windowMs: 60_000 }, // deck listing, per user
   write: { limit: 10, windowMs: 60_000 }, // deck create / update / delete, per user
-  login: { limit: 5, windowMs: 15 * 60_000 }, // login attempts, per IP
-  loginUser: { limit: 10, windowMs: 15 * 60_000 }, // failed logins, per username (from any IP)
-  password: { limit: 5, windowMs: 15 * 60_000 }, // password checks when deleting the account, per user
-  register: { limit: 5, windowMs: 60 * 60_000 }, // new accounts, per IP
+  oauth: { limit: 20, windowMs: 60_000 }, // sign-in / link starts and provider callbacks, per IP
+  exchange: { limit: 20, windowMs: 60_000 }, // trading a one-time sign-in code for a session, per IP
+  newUser: { limit: 5, windowMs: 60 * 60_000 }, // new accounts, per IP
+  account: { limit: 10, windowMs: 60_000 }, // rename, unlink, delete account, per user
 };
 
 /**

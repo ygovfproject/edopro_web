@@ -71,3 +71,33 @@ variable "allowed_origins" {
   description = "Web origins allowed to use the proxy, e.g. [\"https://edopro.example.com\", \"http://localhost:*\"]."
   type        = list(string)
 }
+
+# Sign-in providers for the accounts API. Create an OAuth app at each provider and set its
+# redirect URI to the matching `oauth_redirect_uris` output. A provider without both values
+# is simply not offered. Put these in terraform.tfvars (git-ignored), never in the repo.
+
+variable "google_client_id" {
+  description = "Google OAuth client ID (Google Cloud console → APIs & Services → Credentials → OAuth client ID, type 'Web application')."
+  type        = string
+  default     = ""
+}
+
+variable "google_client_secret" {
+  description = "Google OAuth client secret."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "discord_client_id" {
+  description = "Discord application's client ID (Discord Developer Portal → your app → OAuth2)."
+  type        = string
+  default     = ""
+}
+
+variable "discord_client_secret" {
+  description = "Discord application's client secret."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
