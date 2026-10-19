@@ -2,6 +2,9 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { CardImage, cardHeight, cardRect, forgetVanish, vanishRect } from "../CardImage";
+import { planeFrame, screenToLocal, tiltOf, toPlane, type PlaneFrame } from "./tilt";
+import { zoneKey } from "@/lib/game/actions";
+import { LOC } from "@/lib/game/duel";
 import { useApp } from "../AppContext";
 import type { Fx, FxCard } from "@/lib/game/duel";
 import {
@@ -111,6 +114,8 @@ function lifetime(fx: Fx, tl: SummonTimeline | null): number {
 function FxItem({ fx, me, onDone }: { fx: Fx; me: number; onDone: (id: number) => void }) {
   const { res } = useApp();
   const [rect, setRect] = useState<DOMRect | null>(null);
+  /** On the tilted field, a destroyed card is drawn in the field's plane: where, and how big. */
+  const [onPlane, setOnPlane] = useState<{ frame: PlaneFrame; rect: DOMRect } | null>(null);
   const tl = useMemo(
     () => (isSummon(fx.kind) ? summonTimeline(fx.kind, fx.kind === "link" ? Math.max(1, popcount(fx.linkMarker ?? 0)) : Math.max(1, fx.materials?.length ?? 0)) : null),
     [fx],
@@ -154,6 +159,18 @@ function FxItem({ fx, me, onDone }: { fx: Fx; me: number; onDone: (id: number) =
       finish();
       return;
     }
+    if (fx.kind === "destroy" || fx.kind === "battle") {
+      const frame = planeFrame();
+      const c = frame && toPlane(r.left + r.width / 2, r.top + r.height / 2);
+      if (frame && c) {
+        // Its size as laid out on the field (any card there has it), not as drawn.
+        const sample = document.querySelector<HTMLElement>("[data-board] [data-face]");
+        const w = sample?.offsetWidth ?? r.width;
+        const h = sample?.offsetHeight ?? r.height;
+        const [ow, oh] = fx.sideways ? [h, w] : [w, h];
+        setOnPlane({ frame, rect: new DOMRect(c[0] - ow / 2, c[1] - oh / 2, ow, oh) });
+      }
+    }
     setRect(r);
     const timers = [setTimeout(finish, lifetime(fx, tl))];
     if (fx.kind === "impact") {
@@ -166,10 +183,11 @@ function FxItem({ fx, me, onDone }: { fx: Fx; me: number; onDone: (id: number) =
   if (fx.kind === "lp") return reducedMotion() ? null : <LpChange player={fx.controller} amount={fx.amount ?? 0} />;
   if (!rect) return null;
 
-  const flipped = fx.controller !== me;
+  // The opponent's cards are turned round, except those that come out of their hand.
+  const flipped = fx.controller !== me && !fx.upright;
   const box = boxOf(rect);
   const ghost = (c: FxCard, w: number) => (
-    <CardImage code={c.faceDown ? 0 : c.code} faceDown={c.faceDown} width={w} sideways={c.sideways} flipped={c.controller !== me} />
+    <CardImage code={c.faceDown ? 0 : c.code} faceDown={c.faceDown} width={w} sideways={c.sideways} flipped={c.controller !== me && !c.upright} />
   );
 
   switch (fx.kind) {
@@ -191,12 +209,18 @@ function FxItem({ fx, me, onDone }: { fx: Fx; me: number; onDone: (id: number) =
       return <Melt rect={rect} ghost={ghost(fx, fx.sideways ? rect.height : rect.width)} />;
     case "destroy":
     case "battle": {
-      const card = ghost(fx, fx.sideways ? rect.height : rect.width);
-      return fx.kind === "battle" ? <BattleCut box={box} card={card} rect={rect} /> : <Shatter box={box} card={card} rect={rect} />;
+      // On the tilted field: shatters / is cut in the field's plane, in its perspective.
+      const at = onPlane?.rect ?? rect;
+      const card = ghost(fx, fx.sideways ? at.height : at.width);
+      const shown = fx.kind === "battle" ? <BattleCut box={boxOf(at)} card={card} rect={at} /> : <Shatter box={boxOf(at)} card={card} rect={at} />;
+      return onPlane ? <FieldPlane frame={onPlane.frame}>{shown}</FieldPlane> : shown;
     }
     default: {
       if (!tl) return null;
-      const fp = fallPoint(rect, fx.dir ?? -1);
+      // On the tilted field summoned cards hover above their cell, which is up on screen for
+      // both players (they rise towards the viewer).
+      // On the tilted field it is up the screen for both players (CardImage's landTilted).
+      const fp = fallPoint(rect, document.querySelector("[data-tilt]") ? -1 : (fx.dir ?? -1));
       const info = res?.cards.get(fx.code);
       switch (fx.kind) {
         case "fusion": {
@@ -983,36 +1007,63 @@ function LinkIn({
 /* ---------- battle ---------- */
 
 /**
- * The attacker rushes into its target (or towards the opponent's LP bar for a direct
- * attack), knocks it back a little, and returns to its zone. Uses the card's `translate`
+ * The attacker rushes into its target (or, attacking directly, into the outer edge of the
+ * opponent's middle Spell & Trap Zone, the one by the edge of the field; the LP bar if there
+ * is no such zone), knocks it back a little, and returns to its zone. Uses the card's `translate`
  * property, so its own rotation (defence position, the opponent's side) is kept.
  */
 function bump(cardId: number, targetId: number | undefined, toPlayer: number, tier?: 1 | 2 | 3) {
   const el = document.querySelector<HTMLElement>(`[data-board] [data-card-id="${cardId}"]`);
+  const zone =
+    targetId === undefined ? document.querySelector<HTMLElement>(`[data-board] [data-zone="${zoneKey({ player: toPlayer, location: LOC.SZONE, sequence: 2 })}"]`) : null;
   const target =
     targetId !== undefined
       ? document.querySelector<HTMLElement>(`[data-board] [data-card-id="${targetId}"]`)
-      : document.querySelector<HTMLElement>(`[data-lp="${toPlayer}"]`);
+      : (zone ?? document.querySelector<HTMLElement>(`[data-lp="${toPlayer}"]`));
   if (!el || !target) return;
   const a = el.getBoundingClientRect();
   const b = target.getBoundingClientRect();
   const ax = a.left + a.width / 2;
   const ay = a.top + a.height / 2;
-  // A card: aim at its centre. The LP bar: the point of it straight across from the attacker.
-  const bx = targetId !== undefined ? b.left + b.width / 2 : Math.min(b.right, Math.max(b.left, ax));
-  const by = b.top + b.height / 2;
+  // A card: aim at its centre. The zone: the middle of its outer edge (the one further from
+  // the attacker). The LP bar: the point of it straight across from the attacker.
+  const bx = targetId !== undefined || zone ? b.left + b.width / 2 : Math.min(b.right, Math.max(b.left, ax));
+  // The zone: its outer edge is the edge of the field itself (the far end of the field from
+  // the attacker), whatever rows the field has.
+  const field = zone ? document.querySelector<HTMLElement>("[data-board]")?.getBoundingClientRect() : undefined;
+  const by = zone ? (b.top + b.height / 2 > ay ? (field?.bottom ?? b.bottom) : (field?.top ?? b.top)) : b.top + b.height / 2;
   const dx = bx - ax;
   const dy = by - ay;
   const dist = Math.hypot(dx, dy) || 1;
   // Stop where the two meet (edges touching, a little overlap for the hit).
-  const reach = targetId !== undefined ? (Math.min(a.width, a.height) + Math.min(b.width, b.height)) * 0.42 : a.height * 0.45 + b.height / 2;
+  const reach =
+    targetId !== undefined ? (Math.min(a.width, a.height) + Math.min(b.width, b.height)) * 0.42 : zone ? a.height * 0.45 : a.height * 0.45 + b.height / 2;
   const travel = Math.max(0, dist - reach);
-  const tx = (dx / dist) * travel;
-  const ty = (dy / dist) * travel;
+  // On the tilted field the moves are worked out on screen and turned into the field's plane.
+  let [tx, ty] = screenToLocal(el, (dx / dist) * travel, (dy / dist) * travel);
+  // A direct attack: its front edge must meet the zone's outer edge exactly where it is drawn
+  // there, lifted and grown for the hit (on the tilted field its size changes on the way).
+  if (zone) {
+    const grid = el.closest<HTMLElement>("[data-board]");
+    const at = grid && inGrid(el, grid);
+    const zr = grid && inGrid(zone, grid);
+    if (tiltOf(el) && at && zr) {
+      // Worked out in the field's own plane, where a translate moves the card by exactly
+      // that many layout px: no screen measuring, so nothing on screen can throw it off.
+      const half = (at.h * 1.08) / 2;
+      const towardsTop = zr.y + zr.h / 2 < at.y + at.h / 2;
+      const field = { top: 0, bottom: grid.offsetHeight };
+      tx = zr.x + zr.w / 2 - (at.x + at.w / 2);
+      ty = towardsTop ? field.top + half - (at.y + at.h / 2) : field.bottom - half - (at.y + at.h / 2);
+    } else {
+      [tx, ty] = frontTo(el, tx, ty, bx, by, "0px", "1.08");
+    }
+  }
   // The step back before the rush: away from the target, over half a card.
   const back = Math.min(a.width, a.height) * 0.65;
-  const bx0 = (dx / dist) * back;
-  const by0 = (dy / dist) * back;
+  const [bx0, by0] = screenToLocal(el, (dx / dist) * back, (dy / dist) * back);
+  // Above the other cards and their badges while it moves (on the tilted field, depth decides).
+  const up = tiltOf(el) ? " 12px" : "";
   // Above the other cells while it moves.
   const cell = el.closest<HTMLElement>("[data-cell]");
   const z = cell?.style.zIndex ?? "";
@@ -1020,13 +1071,13 @@ function bump(cardId: number, targetId: number | undefined, toPlayer: number, ti
   const anim = el.animate(
     [
       // A few steps back first, gathering speed (a little crouched)...
-      { translate: "0px 0px", scale: "1", easing: "ease-out" },
-      { translate: `${-bx0}px ${-by0}px`, scale: "0.93", offset: BUMP_WINDUP * 0.8, easing: "ease-in-out" },
-      { translate: `${-bx0 * 0.9}px ${-by0 * 0.9}px`, scale: "0.95", offset: BUMP_WINDUP, easing: "cubic-bezier(.55,0,1,.45)" },
+      { translate: `0px 0px${up}`, scale: "1", easing: "ease-out" },
+      { translate: `${-bx0}px ${-by0}px${up}`, scale: "0.93", offset: BUMP_WINDUP * 0.8, easing: "ease-in-out" },
+      { translate: `${-bx0 * 0.9}px ${-by0 * 0.9}px${up}`, scale: "0.95", offset: BUMP_WINDUP, easing: "cubic-bezier(.55,0,1,.45)" },
       // ...then the rush.
-      { translate: `${tx}px ${ty}px`, scale: "1.08", offset: BUMP_HIT, easing: "ease-out" },
-      { translate: `${tx * 0.9}px ${ty * 0.9}px`, scale: "1.04", offset: BUMP_HIT + 0.1, easing: "ease-in-out" },
-      { translate: "0px 0px", scale: "1" },
+      { translate: `${tx}px ${ty}px${up}`, scale: "1.08", offset: BUMP_HIT, easing: "ease-out" },
+      { translate: `${tx * 0.9}px ${ty * 0.9}px${up}`, scale: "1.04", offset: BUMP_HIT + 0.1, easing: "ease-in-out" },
+      { translate: `0px 0px${up}`, scale: "1" },
     ],
     { duration: BUMP_MS },
   );
@@ -1035,15 +1086,14 @@ function bump(cardId: number, targetId: number | undefined, toPlayer: number, ti
   };
   // The hit sends a wave through the field from where they meet (by the attacker's ATK).
   if (tier) {
-    const hx = ax + tx;
-    const hy = ay + ty;
+    const hx = zone ? bx : ax + (dx / dist) * travel;
+    const hy = zone ? by : ay + (dy / dist) * travel;
     const at = new DOMRect(hx - a.width / 2, hy - a.height / 2, a.width, a.height);
     setTimeout(() => ripple(at, tier), BUMP_MS * BUMP_HIT);
   }
   // The target is knocked back a little when it is hit.
   if (targetId !== undefined) {
-    const kx = (dx / dist) * 8;
-    const ky = (dy / dist) * 8;
+    const [kx, ky] = screenToLocal(target, (dx / dist) * 8, (dy / dist) * 8);
     target.animate(
       [
         { translate: "0px 0px" },
@@ -1054,6 +1104,57 @@ function bump(cardId: number, targetId: number | undefined, toPlayer: number, ti
       { duration: 260, delay: BUMP_MS * BUMP_HIT, easing: "ease-out" },
     );
   }
+}
+
+/** `el`'s layout box inside the field grid (offsets: no transforms count). */
+function inGrid(el: HTMLElement, grid: HTMLElement): { x: number; y: number; w: number; h: number } | null {
+  let x = 0;
+  let y = 0;
+  let e: HTMLElement | null = el;
+  while (e && e !== grid) {
+    x += e.offsetLeft;
+    y += e.offsetTop;
+    const parent = e.offsetParent as HTMLElement | null;
+    if (!parent || !grid.contains(parent) && parent !== grid) return null;
+    e = parent;
+  }
+  return e === grid ? { x, y, w: el.offsetWidth, h: el.offsetHeight } : null;
+}
+
+/**
+ * The translate (from a first guess) that puts `el`'s centre at x = `fx` on screen and its
+ * front edge (the one facing `fy`: its top if `fy` is above it, else its bottom) at y =
+ * `fy`, with `depth` and `scale` as in the hit. Measured, a few Newton steps.
+ */
+function frontTo(el: HTMLElement, x: number, y: number, fx: number, fy: number, depth: string, scale: string): [number, number] {
+  const saved = [el.style.translate, el.style.scale];
+  el.style.scale = scale;
+  const r0 = el.getBoundingClientRect();
+  const up = fy < r0.top + r0.height / 2;
+  const at = (px: number, py: number): [number, number] => {
+    el.style.translate = `${px}px ${py}px ${depth}`;
+    const r = el.getBoundingClientRect();
+    return [r.left + r.width / 2, up ? r.top : r.bottom];
+  };
+  for (let i = 0; i < 5; i++) {
+    const [cx, cy] = at(x, y);
+    const ex = fx - cx;
+    const ey = fy - cy;
+    if (Math.hypot(ex, ey) < 0.5) break;
+    const step = 16;
+    const [ax, ay] = at(x + step, y);
+    const [bx, by] = at(x, y + step);
+    const j11 = (ax - cx) / step;
+    const j21 = (ay - cy) / step;
+    const j12 = (bx - cx) / step;
+    const j22 = (by - cy) / step;
+    const det = j11 * j22 - j12 * j21;
+    if (Math.abs(det) < 1e-6) break;
+    x += (ex * j22 - j12 * ey) / det;
+    y += (j11 * ey - ex * j21) / det;
+  }
+  [el.style.translate, el.style.scale] = saved;
+  return [x, y];
 }
 
 /* ---------- into a pile ---------- */
@@ -1274,16 +1375,33 @@ function ripple(at: DOMRect, tier: 1 | 2 | 3) {
     const push = d < 0.3 ? 0 : amp * unit * 0.35;
     const ux = (dx / len) * push;
     const uy = (dy / len) * push;
+    // Moved with translate/scale, which add to the cell's own transform (it sits a hair
+    // above the tilted field), and lit by its background and its card's picture: a filter
+    // on the cell would flatten it, laying its badges down.
+    const timing = { duration, delay: d * [0, 65, 75, 85][tier], easing: "ease-out" };
     el.animate(
       [
-        { transform: "none", filter: "none" },
-        { transform: `translate(${ux}px, ${uy}px) scale(${1 - amp})`, filter: `brightness(${1 + amp * 2.5})`, offset: 0.28 },
-        { transform: `translate(${-ux * 0.45}px, ${-uy * 0.45}px) scale(${1 + amp * 0.5})`, filter: "brightness(1)", offset: 0.58 },
-        { transform: `translate(${ux * 0.15}px, ${uy * 0.15}px) scale(${1 - amp * 0.18})`, offset: 0.82 },
-        { transform: "none", filter: "none" },
+        { translate: "0px 0px", scale: "1" },
+        { translate: `${ux}px ${uy}px`, scale: `${1 - amp}`, offset: 0.28 },
+        { translate: `${-ux * 0.45}px ${-uy * 0.45}px`, scale: `${1 + amp * 0.5}`, offset: 0.58 },
+        { translate: `${ux * 0.15}px ${uy * 0.15}px`, scale: `${1 - amp * 0.18}`, offset: 0.82 },
+        { translate: "0px 0px", scale: "1" },
       ],
-      { duration, delay: d * [0, 65, 75, 85][tier], easing: "ease-out" },
+      timing,
     );
+    el.animate([{ backgroundColor: `rgba(255,255,255,${Math.min(0.5, amp * 2.2)})`, offset: 0.28 }, { offset: 0.58 }], timing);
+    el.querySelectorAll<HTMLElement>("[data-face]").forEach((face) => {
+      if (getComputedStyle(face).filter !== "none") return; // negated: keeps its look
+      face.animate(
+        [
+          { filter: "brightness(1)" },
+          { filter: `brightness(${1 + amp * 2.5})`, offset: 0.28 },
+          { filter: "brightness(1)", offset: 0.58 },
+          { filter: "brightness(1)" },
+        ],
+        timing,
+      );
+    });
   });
 }
 
@@ -1344,6 +1462,41 @@ function Burst({ size, color, at }: { size: number; color: string; at: number })
 }
 
 /* ---------- destroyed by an effect / by battle ---------- */
+
+/**
+ * A copy of the tilted field's plane over the page (same place, perspective and tilt):
+ * what is drawn inside, at the field grid's own layout coordinates, shows in the field's
+ * perspective.
+ */
+function FieldPlane({ frame, children }: { frame: PlaneFrame; children: ReactNode }) {
+  return (
+    <div
+      style={{
+        position: "absolute",
+        left: frame.left,
+        top: frame.top,
+        width: frame.width,
+        height: frame.height,
+        perspective: frame.perspective,
+        perspectiveOrigin: frame.origin,
+      }}
+    >
+      <div
+        style={{
+          position: "absolute",
+          left: frame.gridLeft,
+          top: frame.gridTop,
+          width: frame.gridWidth,
+          height: frame.gridHeight,
+          transform: frame.transform,
+          transformStyle: "preserve-3d",
+        }}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
 
 const SHARDS: { clip: string; dx: number; dy: number; rot: number }[] = [
   { clip: "0 0, 55% 0, 42% 44%, 0 34%", dx: -0.7, dy: -0.6, rot: -40 },

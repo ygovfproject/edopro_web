@@ -205,6 +205,9 @@ export interface FxCard {
   controller: number;
   faceDown: boolean;
   sideways: boolean;
+  /** Shown the right way up even if it is the opponent's: it was in their hand, where a
+   * revealed card faces you (see HandRow). */
+  upright?: boolean;
 }
 
 export type SummonFx = ExtraSummon;
@@ -1179,6 +1182,7 @@ export class DuelState {
             controller: from.controller,
             faceDown: !!(from.location === LOC.MZONE && fromPos & POS.FACEDOWN),
             sideways: from.location === LOC.MZONE && !!(fromPos & POS.DEFENSE),
+            upright: from.location === LOC.HAND,
           });
           this.hold = Math.max(this.hold, TRIBUTE_HOLD);
         }
@@ -1217,6 +1221,7 @@ export class DuelState {
               ),
               sideways:
                 from.location === LOC.MZONE && !!(fromPos & POS.DEFENSE),
+              upright: from.location === LOC.HAND,
               form: picked ?? this.materialForm(kind, card, msg.card),
               previewed: !!picked,
             });
@@ -1235,6 +1240,7 @@ export class DuelState {
               ),
               sideways:
                 from.location === LOC.MZONE && !!(fromPos & POS.DEFENSE),
+              upright: from.location === LOC.HAND,
             },
           });
         } else if (
@@ -1321,6 +1327,7 @@ export class DuelState {
             controller: from.controller,
             faceDown: !!(fromPos & POS.FACEDOWN),
             sideways: from.location === LOC.MZONE && !!(fromPos & POS.DEFENSE),
+            upright: from.location === LOC.HAND,
             pile: `${to.controller}-${to.location}`,
             bottom:
               to.location === LOC.DECK &&

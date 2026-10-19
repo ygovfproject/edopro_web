@@ -5,6 +5,7 @@ import { Box } from "@mui/material";
 import LinkIcon from "@mui/icons-material/Link";
 import { useApp } from "./AppContext";
 import { DROP_MS, FADE_MS, FLY_MS, LIFT, WINDUP, motion, type AppearStyle, type LandPlan } from "@/lib/game/motion";
+import { UPRIGHT, placeOnScreen, tiltOf } from "./duel/tilt";
 import { cardImage } from "@/lib/data/config";
 
 /** Every card is drawn at exactly 59:86 (width:height). */
@@ -40,6 +41,21 @@ interface Props {
 /* ---------- move animations (FLIP) ---------- */
 
 const lastRects = new Map<number, DOMRect>();
+/**
+ * Where each card's element sits in the page layout (offsets, which transforms don't
+ * change), to tell a real change of place (a hand re-centring) from its cell being shaken,
+ * scaled or lifted by an effect, or its rect read mid-animation on the tilted field.
+ */
+const lastLayout = new Map<number, string>();
+function layoutOf(el: HTMLElement): string {
+  let x = 0;
+  let y = 0;
+  for (let e: HTMLElement | null = el; e; e = e.offsetParent as HTMLElement | null) {
+    x += e.offsetLeft;
+    y += e.offsetTop;
+  }
+  return `${x},${y},${el.offsetWidth},${el.offsetHeight}`;
+}
 /** The element showing each card right now, so its rect can be re-read after a resize. */
 const tracked = new Map<number, HTMLElement>();
 if (typeof window !== "undefined") {
@@ -51,7 +67,10 @@ if (typeof window !== "undefined") {
     pending = requestAnimationFrame(() => {
       for (const [id, el] of tracked) {
         if (!el.isConnected) tracked.delete(id);
-        else if (!el.getAnimations().length) lastRects.set(id, el.getBoundingClientRect());
+        else if (!el.getAnimations().length) {
+          lastRects.set(id, el.getBoundingClientRect());
+          lastLayout.set(id, layoutOf(el));
+        }
       }
     });
   });
@@ -99,10 +118,102 @@ const APPEAR: Record<AppearStyle, [Keyframe, Keyframe, number]> = {
 };
 
 /**
+ * landAnimation on the tilted field: the card hovers above its cell (lifted off the plane,
+ * towards the viewer) and drops onto it. Without a wind-up it hovers in the field's
+ * perspective all along. With one, it first shows flat to the screen (turned back by the
+ * field's tilt) and upright, and during the wind-up turns to lie like the field before it
+ * drops. Where it hovers on screen and how big it is there match the flat field (and the
+ * effects drawn at the fall point): above its cell, up the screen for both players, at
+ * LIFT.scale. Timing, glow and every other part are as in landAnimation.
+ */
+function landTilted(el: HTMLElement, plan: LandPlan, prev: DOMRect | undefined, now: DOMRect, tilt: number) {
+  const w = WINDUP[plan.windup ?? 0];
+  const sin = Math.sin((tilt * Math.PI) / 180);
+  // Lifted off the plane far enough that a card stood up to face the screen stays clear of
+  // it (in front of the cards around it too); its size on screen is set separately.
+  const z = (LIFT.rise * now.height) / sin;
+  const enterMs = plan.enter === "fly" ? FLY_MS : plan.enter === "fade" || plan.enter === "grow" ? FADE_MS : 1;
+  const shown = plan.hold + enterMs;
+  // Only when there is time left for the wind-up before the drop.
+  const windsUp = plan.dropAt !== undefined && w.ms > 0 && plan.dropAt > shown;
+  const flat = windsUp ? -tilt : 0;
+  // The card first shows upright, bottom edge down (an opponent's card the way you see
+  // your own), and turns to its place's angle (defense: sideways; opponent: turned 180°)
+  // during the wind-up.
+  const angle = Number(el.dataset.angle) || 0;
+  const spin = windsUp ? -(angle > 180 ? angle - 360 : angle) : 0;
+  const tf = (x: number, y: number, depth: number, turn: number, scale: number, z2 = 0) =>
+    `translate3d(${x}px, ${y}px, ${depth}px) rotateX(${turn}deg) rotateZ(${z2}deg) scale(${scale})`;
+  // Sizes on screen: how much this row of the field shrinks a card, and the card's width as
+  // it is turned in each frame (upright when it winds up, else as it lies in its cell).
+  const face = el.firstElementChild as HTMLElement | null;
+  const faceW = face?.offsetWidth || el.offsetWidth;
+  const faceH = face?.offsetHeight || el.offsetHeight;
+  const row = now.width / (el.offsetWidth || 1);
+  const shownW = (windsUp ? (((angle + spin) % 180) + 180) % 180 === 0 : angle % 180 === 0) ? faceW : faceH;
+  const cx = now.left + now.width / 2;
+  const cy = now.top + now.height / 2;
+  // "Above" is up the screen for both players: the field leans back, so up is away from
+  // the field towards the viewer for the opponent's cards too.
+  const above = (rise: number) => cy - rise * now.height;
+  const hover = (depth: number, turn: number, z2: number, rise: number, size: number, x = cx, y = above(rise)) =>
+    placeOnScreen(el, (px, py, s) => tf(px, py, depth, turn, s, z2), x, y, size * shownW * row);
+  const rest = tf(0, 0, 0, 0, 1);
+  const lift = hover(z, flat, spin, LIFT.rise, LIFT.scale);
+  const at = plan.dropAt !== undefined ? lift : rest;
+  let start = at;
+  if (plan.enter === "grow") start = hover(z, flat, spin, LIFT.rise, LIFT.scale * 0.5);
+  if (plan.enter === "fly" && prev && now.width) {
+    if (windsUp) {
+      // From where it was, already stood up and upright, at the size it was there.
+      start = placeOnScreen(el, (px, py, s) => tf(px, py, z, flat, s, spin), prev.left + prev.width / 2, prev.top + prev.height / 2, prev.width);
+    } else {
+      start = placeOnScreen(el, (px, py, s) => tf(px, py, 0, 0, s), prev.left + prev.width / 2, prev.top + prev.height / 2, prev.width);
+    }
+  }
+  const total = plan.dropAt !== undefined ? Math.max(plan.dropAt, shown) + DROP_MS : shown;
+  const o = (t: number) => Math.min(1, Math.max(0, t / total));
+  const visibleFrom = plan.enter === "fly" ? 1 : 0;
+  const frames: Keyframe[] = [{ offset: 0, transform: start, opacity: visibleFrom }];
+  if (plan.hold > 0) frames.push({ offset: o(plan.hold), transform: start, opacity: visibleFrom });
+  frames.push({ offset: o(shown), transform: at, opacity: 1, easing: "cubic-bezier(.55,0,1,.45)" });
+  if (plan.dropAt !== undefined) {
+    const windMs = Math.min(w.ms, Math.max(0, plan.dropAt - shown));
+    if (windMs > 0) {
+      // Wind-up: rises higher and grows, turning from flat-to-screen to the field's tilt
+      // (and from upright to its place's angle).
+      const lies = (angle % 180 === 0 ? faceW : faceH) / shownW;
+      const high = hover(z * (1 + w.rise / LIFT.rise), 0, 0, LIFT.rise + w.rise, (LIFT.scale + w.grow) * lies);
+      frames.push({ offset: o(plan.dropAt - windMs), transform: lift, opacity: 1, easing: "cubic-bezier(.3,0,.3,1)" });
+      frames.push({ offset: o(plan.dropAt), transform: high, opacity: 1, easing: "cubic-bezier(.55,0,1,.45)" });
+    } else if (plan.dropAt > shown) {
+      frames.push({ offset: o(plan.dropAt), transform: lift, opacity: 1, easing: "cubic-bezier(.55,0,1,.45)" });
+    }
+    frames.push({ offset: 1, transform: rest, opacity: 1 });
+  }
+  frames[0].easing = plan.enter === "fly" ? "cubic-bezier(.2,.7,.2,1)" : "linear";
+  if (frames.length > 2 && plan.hold > 0) frames[1].easing = plan.enter === "fly" ? "cubic-bezier(.2,.7,.2,1)" : "ease-out";
+  if (plan.glow) {
+    const c = plan.glow;
+    const lit = `brightness(1.55) drop-shadow(0 0 8px ${c}) drop-shadow(0 0 24px ${c})`;
+    const flare = `brightness(2.2) drop-shadow(0 0 12px ${c}) drop-shadow(0 0 36px ${c})`;
+    const off = `brightness(1) drop-shadow(0 0 0px transparent) drop-shadow(0 0 0px transparent)`;
+    const shownAt = plan.hold > 0 ? 2 : 1;
+    frames.forEach((f, i) => {
+      f.filter = i === frames.length - 1 && plan.dropAt !== undefined ? off : i <= shownAt ? flare : lit;
+    });
+  }
+  el.animate(frames, { duration: total, fill: "none" });
+  return total;
+}
+
+/**
  * A summoned card's arrival (see LandPlan): hidden for `hold`, then it flies / fades / cuts in
  * at the fall point above its zone (bigger), waits, and drops into the zone.
  */
 function landAnimation(el: HTMLElement, plan: LandPlan, prev: DOMRect | undefined, now: DOMRect) {
+  const tilt = tiltOf(el);
+  if (tilt) return landTilted(el, plan, prev, now, tilt);
   const lift = `translate(0, ${plan.dir * LIFT.rise * now.height}px) scale(${LIFT.scale})`;
   const at = plan.dropAt !== undefined ? lift : "translate(0, 0) scale(1)";
   let start = at;
@@ -156,6 +267,17 @@ function landAnimation(el: HTMLElement, plan: LandPlan, prev: DOMRect | undefine
   return total;
 }
 
+/**
+ * The transform that shows `el` (now at `now` on screen) moved by (sdx, sdy) on screen and
+ * `width` px wide: where a move starts from. On the tilted field both are found by
+ * measuring, since a card's size on screen there depends on where it is in the field
+ * (a plain scale would shrink or grow it twice, and it would jump as it set off).
+ */
+function flipFrom(el: HTMLElement, now: DOMRect, sdx: number, sdy: number, width: number): string {
+  if (!tiltOf(el)) return `translate(${sdx}px, ${sdy}px) scale(${width / (now.width || 1)})`;
+  return placeOnScreen(el, (x, y, s) => `translate(${x}px, ${y}px) scale(${s})`, now.left + now.width / 2 + sdx, now.top + now.height / 2 + sdy, width);
+}
+
 function useMoveAnimation(trackId: number | undefined) {
   const ref = useRef<HTMLDivElement>(null);
   const shown = useRef(trackId);
@@ -167,30 +289,32 @@ function useMoveAnimation(trackId: number | undefined) {
       if (shown.current === trackId) {
         // Still moving. Has its place changed meanwhile (e.g. the hand re-centred as another
         // card came in)? Look where it is now, and where its place is without the animation.
-        const visual = el.getBoundingClientRect();
-        const saved = running.map((a) => ({ frames: (a.effect as KeyframeEffect).getKeyframes(), timing: a.effect!.getTiming(), time: a.currentTime }));
-        running.forEach((a) => a.cancel());
-        const place = el.getBoundingClientRect();
+        // Compared by layout: the rect would also change while its cell ripples or is
+        // lifted, and restarting the flight then makes it judder.
+        const layout = layoutOf(el);
         const dest = lastRects.get(trackId);
-        if (!dest || (Math.abs(place.left - dest.left) < 2 && Math.abs(place.top - dest.top) < 2)) {
-          // Same place: carry on exactly where it was.
-          for (const a of saved) {
-            const again = el.animate(a.frames, a.timing);
-            again.currentTime = a.time;
-          }
-          return;
-        }
+        if (!dest || lastLayout.get(trackId) === layout) return; // Same place: carry on.
+        lastLayout.set(trackId, layout);
+        // Only its own moves (transform) are redone. Effects that move it relative to its
+        // place with `translate` (an attack's rush, a knock-back, a shuffle) carry on: they
+        // follow the new place by themselves, and stopping one cuts an attack short.
+        const moves = running.filter((a) => (a.effect as KeyframeEffect).getKeyframes().some((k) => k.transform !== undefined));
+        // (Its new place is picked up once they are done: the next update glides it there.)
+        if (!moves.length) return;
+        const visual = el.getBoundingClientRect();
+        moves.forEach((a) => a.cancel());
+        const place = el.getBoundingClientRect();
         // A new place: glide there from where it was on screen right before this update (no
         // jump). The page has already moved it with its place, so that is its old place plus
         // how far off its place the animation still had it.
         lastRects.set(trackId, place);
-        const dx = visual.left - place.left + (dest.left - place.left) + (visual.width - place.width) / 2;
-        const dy = visual.top - place.top + (dest.top - place.top) + (visual.height - place.height) / 2;
-        const glide = Math.min(520, 380 + Math.hypot(dx, dy) * 0.4);
+        const sdx = visual.left - place.left + (dest.left - place.left) + (visual.width - place.width) / 2;
+        const sdy = visual.top - place.top + (dest.top - place.top) + (visual.height - place.height) / 2;
+        const glide = Math.min(520, 380 + Math.hypot(sdx, sdy) * 0.4);
         arrivals.set(trackId, performance.now() + glide);
         el.animate(
           [
-            { transform: `translate(${dx}px, ${dy}px) scale(${visual.width / (place.width || 1)})`, zIndex: 50 },
+            { transform: flipFrom(el, place, sdx, sdy, visual.width), zIndex: 50 },
             { transform: "translate(0, 0) scale(1)", zIndex: 50 },
           ],
           // Already moving: carries on at its pace (no fresh burst of speed), settles gently.
@@ -206,6 +330,7 @@ function useMoveAnimation(trackId: number | undefined) {
     const now = el.getBoundingClientRect();
     const prev = lastRects.get(trackId);
     lastRects.set(trackId, now);
+    lastLayout.set(trackId, layoutOf(el));
     const vanished = motion.vanish.delete(trackId);
     if (vanished && prev) vanishRects.set(trackId, prev);
     const plan = motion.land.get(trackId);
@@ -238,19 +363,19 @@ function useMoveAnimation(trackId: number | undefined) {
       if (r) from = new DOMRect(r.left + r.width / 2 - now.width / 2, r.top + r.height / 2 - now.height / 2, now.width, now.height);
     }
     if (!from || !now.width) return;
-    const dx = from.left + from.width / 2 - (now.left + now.width / 2);
-    const dy = from.top + from.height / 2 - (now.top + now.height / 2);
-    if (Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+    const sdx = from.left + from.width / 2 - (now.left + now.width / 2);
+    const sdy = from.top + from.height / 2 - (now.top + now.height / 2);
+    if (Math.abs(sdx) < 3 && Math.abs(sdy) < 3) return;
     const scale = from.width / now.width;
-    const distance = Math.hypot(dx, dy);
+    const distance = Math.hypot(sdx, sdy);
     // Sliding along its row (a hand re-centring): slower and gentle. Anything else: a quick flight.
-    const slide = Math.abs(dy) < 3 && Math.abs(scale - 1) < 0.01 && Math.abs(dx) < now.width * 3;
+    const slide = Math.abs(sdy) < 3 && Math.abs(scale - 1) < 0.01 && Math.abs(sdx) < now.width * 3;
     const flight = slide ? 450 : Math.min(550, 220 + distance * 0.5);
     const delay = startAt !== undefined ? Math.max(0, startAt - performance.now()) : 0;
     arrivals.set(trackId, performance.now() + delay + flight);
     el.animate(
       [
-        { transform: `translate(${dx}px, ${dy}px) scale(${scale})`, zIndex: 50 },
+        { transform: flipFrom(el, now, sdx, sdy, from.width), zIndex: 50 },
         { transform: "translate(0, 0) scale(1)", zIndex: 50 },
       ],
       // Waits where it was until its turn.
@@ -404,27 +529,32 @@ const FLIP_MS = 420;
  * edge-on still showing its old side, swaps sides, and turns back open. Returns the side and
  * code to draw right now, the element to turn, and whether it is turning.
  */
-function useFlip(trackId: number | undefined, back: boolean, code: number) {
+function useFlip(trackId: number | undefined, back: boolean, code: number, spin: number) {
   const ref = useRef<HTMLDivElement>(null);
-  const last = useRef({ id: trackId, back, code });
+  const last = useRef({ id: trackId, back, code, spin });
   /** The old side, shown until the card is edge-on. */
   const [old, setOld] = useState<{ back: boolean; code: number } | null>(null);
   const [turning, setTurning] = useState(false);
   useLayoutEffect(() => {
     const prev = last.current;
-    last.current = { id: trackId, back, code };
+    last.current = { id: trackId, back, code, spin };
     // Only the same card changing sides (not a new card in this spot).
     if (trackId === undefined || prev.id !== trackId || prev.back === back) return;
     setOld({ back: prev.back, code: prev.code });
     setTurning(true);
+    // A card turned round (the opponent's, see `spin`) that comes the right way up as it
+    // turns over (a card revealed in their hand) swaps that too while edge-on, so it only
+    // turns over, without also spinning round.
+    const a = `rotate(${prev.spin}deg)`;
+    const b = `rotate(${spin}deg)`;
     const anim = ref.current?.animate(
       [
         // One continuous turn: edge-on at the halfway point (where the sides swap), then it
         // keeps turning the same way and opens from the other edge.
-        { transform: "perspective(700px) rotateY(0deg) scale(1)", easing: "ease-in" },
-        { transform: "perspective(700px) rotateY(-90deg) scale(1.06)", offset: 0.5 },
-        { transform: "perspective(700px) rotateY(90deg) scale(1.06)", offset: 0.5, easing: "ease-out" },
-        { transform: "perspective(700px) rotateY(0deg) scale(1)" },
+        { transform: `perspective(700px) rotateY(0deg) scale(1) ${a}`, easing: "ease-in" },
+        { transform: `perspective(700px) rotateY(-90deg) scale(1.06) ${a}`, offset: 0.5 },
+        { transform: `perspective(700px) rotateY(90deg) scale(1.06) ${b}`, offset: 0.5, easing: "ease-out" },
+        { transform: `perspective(700px) rotateY(0deg) scale(1) ${b}` },
       ],
       { duration: FLIP_MS },
     );
@@ -442,6 +572,8 @@ function useFlip(trackId: number | undefined, back: boolean, code: number) {
   const changing = turning || old !== null || (trackId !== undefined && last.current.id === trackId && last.current.back !== back);
   // Keep the newest code for the old side's face, if it was face-up and nothing better is known.
   if (!old) last.current.code = code;
+  // (Not in the render that starts a turn: the effect still needs the old way round.)
+  if (!old && !turning && last.current.back === back) last.current.spin = spin;
   return { ref, turning, changing, back: old ? old.back : back, code: old ? old.code || code : code };
 }
 
@@ -474,7 +606,10 @@ function CardImageInner({
   const { config, res } = useApp();
   const [broken, setBroken] = useState<number | null>(null);
   const ref = useMoveAnimation(trackId);
-  const flip = useFlip(trackId, faceDown || !code, code);
+  // Turned 180° (the opponent's cards): drawn on the turning element, so it can change sides
+  // with the card when it turns over (see useFlip); lying sideways is drawn around it.
+  const spin = flipped ? 180 : 0;
+  const flip = useFlip(trackId, faceDown || !code, code, spin);
   const height = cardHeight(width);
   const showBack = faceDown || !code;
   // The negated look's filter must be on the page before the card is drawn with it.
@@ -497,6 +632,7 @@ function CardImageInner({
     <Box
       ref={ref}
       data-card-id={trackId}
+      data-angle={angle}
       title={title ?? (showBack ? undefined : name)}
       onClick={onClick}
       onMouseEnter={() => onHover?.(code)}
@@ -511,17 +647,22 @@ function CardImageInner({
         transition: "opacity .15s ease",
         // A negated card's glitched cross only shows on hover.
         "& .negate-x": { opacity: 0, transition: "opacity .12s ease" },
+        // On the tilted field: lets the Chain Link badge stand up (see UPRIGHT). A see-through
+        // card would be flattened (badge and all), so there its parts are dimmed instead.
+        "[data-tilt] &": { transformStyle: "preserve-3d", opacity: 1 },
+        ...(dim ? { "[data-tilt] & > *": { opacity: 0.45 } } : {}),
         "&:hover .negate-x": { opacity: 1 },
       }}
     >
       <Box
+        data-face
         sx={{
           position: "absolute",
           left: "50%",
           top: "50%",
           width,
           height,
-          transform: `translate(-50%, -50%) rotate(${angle}deg)`,
+          transform: `translate(-50%, -50%) rotate(${angle - spin}deg)`,
           borderRadius: "4px",
           boxShadow: selected ? "0 0 0 3px #f5c518, 0 0 12px 3px rgba(245,197,24,.8)" : ring,
           overflow: "hidden",
@@ -537,7 +678,7 @@ function CardImageInner({
             : {}),
         }}
       >
-        <Box ref={flip.ref} sx={{ width, height }}>
+        <Box ref={flip.ref} sx={{ width, height, transform: `rotate(${spin}deg)`, transition: flip.changing ? "none" : "transform .25s ease" }}>
         {flip.back ? (
           <CardBack width={width} height={height} />
         ) : broken === flip.code || !config ? (
@@ -603,7 +744,19 @@ function CardImageInner({
         </Box>
       )}
       {chainLinks && chainLinks.length > 0 && (
-        <Box sx={{ position: "absolute", top: -10, left: "50%", transform: "translateX(-50%)", display: "flex", gap: "2px", zIndex: 5, pointerEvents: "none" }}>
+        <Box
+          sx={{
+            position: "absolute",
+            top: -10,
+            left: "50%",
+            transform: "translateX(-50%)",
+            "[data-tilt] &": { transform: `translateX(-50%) ${UPRIGHT}` },
+            display: "flex",
+            gap: "2px",
+            zIndex: 5,
+            pointerEvents: "none",
+          }}
+        >
           {chainLinks.map((n) => (
             <Box
               key={n}

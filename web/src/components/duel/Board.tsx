@@ -9,6 +9,8 @@ import { zoneKey, type Zone } from "@/lib/game/actions";
 import { fieldLayout } from "@/lib/game/layout";
 import { HAND_STEP, attributeColor, motion, type PickForm } from "@/lib/game/motion";
 import { PickLayer } from "./fx/MaterialForm";
+import { TILT_DEG, UPRIGHT, planeGeometry } from "./tilt";
+import { cardImage } from "@/lib/data/config";
 
 export interface ZoneGlow {
   id: number;
@@ -69,6 +71,10 @@ function glowPick(color: string) {
   };
 }
 
+
+/** How far each card in a pile peeks out from under the one on it (px). */
+const PILE_STEP = 0.5;
+
 /** White over the picked Link material's picture, so it reads as a white card. */
 const glowPickVeil = {
   position: "absolute",
@@ -88,7 +94,7 @@ function isDefense(c: DuelCard) {
 
 export default function Board(p: BoardProps) {
   const { duel, cardWidth: W } = p;
-  const { res } = useApp();
+  const { res, config } = useApp();
   const H = cardHeight(W);
   const cell = H + 6;
   const me = duel.me;
@@ -134,6 +140,8 @@ export default function Board(p: BoardProps) {
         key={key}
         // Field cells ripple when a summoned card lands (FxOverlay).
         data-cell
+        // Direct attacks aim at a zone (FxOverlay's bump).
+        data-zone={k}
         onClick={selectable ? () => p.onZoneClick(z) : undefined}
         sx={{
           gridColumn,
@@ -155,6 +163,11 @@ export default function Board(p: BoardProps) {
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
+          // Cards lift off the tilted field in 3D (summons), so 3D passes through the cell.
+          transformStyle: "preserve-3d",
+          // A hair above the field's own plane, so the pointer always hits the cell, not the
+          // grid behind it (same plane: hit testing flickers between them, and the cursor too).
+          transform: "translateZ(1px)",
           cursor: selectable ? "pointer" : "default",
           boxShadow: selectable
             ? "inset 0 0 12px rgba(230,230,230,.35)"
@@ -198,8 +211,11 @@ export default function Board(p: BoardProps) {
             <Box
               sx={{
                 position: "relative",
+                transformStyle: "preserve-3d",
                 opacity: pick && pick.shape !== "glow" ? 0 : 1,
-                transform: pick && pick.shape !== "glow" ? "scale(.75)" : "none",
+                // A hair above the cell, so on the tilted field the pointer always hits the
+                // card, not the cell in the same plane.
+                transform: pick && pick.shape !== "glow" ? "translateZ(1px) scale(.75)" : "translateZ(1px)",
                 transition: "opacity .25s ease, transform .25s ease, filter .25s ease",
                 ...(pick?.shape === "glow" ? glowPick(pick.color) : {}),
               }}
@@ -235,7 +251,7 @@ export default function Board(p: BoardProps) {
               position: "absolute",
               bottom: -2,
               left: "50%",
-              transform: "translateX(-50%)",
+              transform: `translateX(-50%) ${UPRIGHT}`,
               bgcolor: "rgba(0,0,0,.78)",
               px: 0.5,
               borderRadius: 0.5,
@@ -266,7 +282,7 @@ export default function Board(p: BoardProps) {
                 top: "50%",
                 width: size,
                 height: size,
-                transform: "translate(-50%, -50%) rotate(45deg)",
+                transform: `translate(-50%, -50%) ${UPRIGHT} rotate(45deg)`,
                 borderRadius: "4px",
                 bgcolor: isLeftPz ? "#1e63d6" : "#c62828",
                 border: "2px solid rgba(255,255,255,.9)",
@@ -294,6 +310,8 @@ export default function Board(p: BoardProps) {
                 borderRadius: "3px",
                 pointerEvents: "none",
                 zIndex: 4,
+                // Over the card (it sits 1px above the cell), under the badges.
+                transform: "translateZ(2px)",
                 opacity: 0,
                 animation: `zoneGlow 900ms ease-out ${glow.delay}ms forwards`,
                 "@keyframes zoneGlow": {
@@ -315,15 +333,16 @@ export default function Board(p: BoardProps) {
                   top: "50%",
                   width: isMonsterZone && isDefense(card) ? H : W,
                   height: isMonsterZone && isDefense(card) ? W : H,
-                  transform: "translate(-50%, -50%)",
+                  transform: "translate(-50%, -50%) translateZ(2px)",
                   borderRadius: "4px",
                   bgcolor: glow.color,
-                  mixBlendMode: "overlay",
+                  // No blend mode: blending makes the cell a flat group, which lays its
+                  // badges down on the tilted field.
                   pointerEvents: "none",
                   zIndex: 3,
                   opacity: 0,
                   animation: `cardBlink 700ms ease-in-out ${glow.delay}ms`,
-                  "@keyframes cardBlink": { "0%, 50%, 100%": { opacity: 0 }, "25%, 75%": { opacity: 0.85 } },
+                  "@keyframes cardBlink": { "0%, 50%, 100%": { opacity: 0 }, "25%, 75%": { opacity: 0.45 } },
                 }}
               />
             )}
@@ -341,6 +360,46 @@ export default function Board(p: BoardProps) {
     // A card in it we can use (rare for a Deck) always opens it.
     const openable = hasAction || p.canOpenPile(player, location);
     const links = list.flatMap((c) => p.chainLinks.get(c.id) ?? []);
+    // The pile is drawn as a stack: every card under the top one peeks out PILE_STEP further
+    // towards the bottom of the screen, for both players, and to the left (the Extra Deck:
+    // the right) as its owner sees it, so the opponent's go the other way sideways: one
+    // layer per card, so a pile is as thick as it is big. The bottom card sits where a lone card would
+    // (centred in the cell); the ones on it are shifted the other way.
+    const layers = Math.max(0, list.length - 1);
+    const side = (location === LOC.EXTRA ? 1 : -1) * (player === me ? 1 : -1);
+    const down = 1;
+    const sideways = location === LOC.REMOVED;
+    const angle = (sideways ? 90 : 0) + ((location === LOC.REMOVED ? player === me : player !== me) ? 180 : 0);
+    const faceUp = (c: DuelCard) => !!c.code && (location === LOC.GRAVE || ((location === LOC.REMOVED || location === LOC.EXTRA) && !isFaceDown(c)));
+    const back = config?.cardBackUrl || `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/img/card-back.jpg`;
+    // Layer k (1 = right under the top card, `layers` = the bottom card, in place).
+    const shift = (k: number) => `translate(${side * (k - layers) * PILE_STEP}px, ${down * (k - layers) * PILE_STEP}px)`;
+    const under: React.ReactNode[] = [];
+    for (let k = layers; k >= 1; k--) {
+      const c = list[layers - k];
+      under.push(
+        <img
+          key={k}
+          src={faceUp(c) && config ? cardImage(config, c.code) : back}
+          alt=""
+          draggable={false}
+          loading="lazy"
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: W,
+            height: H,
+            borderRadius: 3,
+            objectFit: "cover",
+            // Darker, and every other one darker still: each card's edge shows as a line,
+            // so it reads as a stack of cards, not one bigger card behind the top one.
+            filter: `brightness(${k % 2 ? 0.62 : 0.42})`,
+            transform: `translate(-50%, -50%) ${shift(k)} rotate(${angle}deg)`,
+          }}
+        />,
+      );
+    }
     return (
       <Box
         data-cell
@@ -362,24 +421,33 @@ export default function Board(p: BoardProps) {
           alignItems: "center",
           justifyContent: "center",
           cursor: openable ? "pointer" : "default",
+          transformStyle: "preserve-3d",
+          transform: "translateZ(1px)",
           bgcolor: "rgba(255,255,255,0.03)",
         }}
       >
+        {layers > 0 && (
+          // The cards under the top one (flat: drawn in order, all in the cell's plane).
+          <Box sx={{ position: "absolute", left: "50%", top: "50%", width: 0, height: 0, pointerEvents: "none" }}>{under}</Box>
+        )}
         {top && (
-          <CardImage
-            // One element per top card (see the zone above).
-            key={top.id}
-            code={faceUpTop ? top.code : 0}
-            width={W}
-            faceDown={!faceUpTop}
-            sideways={location === LOC.REMOVED}
-            // Banished cards are turned a further 180° on top of lying sideways.
-            flipped={location === LOC.REMOVED ? player === me : player !== me}
-            trackId={top.id}
-            chainLinks={links.length ? links : undefined}
-            highlight={p.linked.has(top.id) ? "linked" : null}
-            onHover={() => faceUpTop && p.onHover(top, top.code)}
-          />
+          // A hair above the cards under it, so it never fights them for the same plane.
+          <Box sx={{ transform: `${shift(0)} translateZ(0.5px)`, transformStyle: "preserve-3d" }}>
+            <CardImage
+              // One element per top card (see the zone above).
+              key={top.id}
+              code={faceUpTop ? top.code : 0}
+              width={W}
+              faceDown={!faceUpTop}
+              sideways={sideways}
+              // Banished cards are turned a further 180° on top of lying sideways.
+              flipped={location === LOC.REMOVED ? player === me : player !== me}
+              trackId={top.id}
+              chainLinks={links.length ? links : undefined}
+              highlight={p.linked.has(top.id) ? "linked" : null}
+              onHover={() => faceUpTop && p.onHover(top, top.code)}
+            />
+          </Box>
         )}
         {list.length > 0 && (
           <Box
@@ -394,6 +462,7 @@ export default function Board(p: BoardProps) {
               fontWeight: 700,
               pointerEvents: "none",
               zIndex: 2,
+              transform: UPRIGHT,
             }}
           >
             {list.length}
@@ -461,29 +530,37 @@ export default function Board(p: BoardProps) {
   if (separatePz) {
     // MR3: hands share the row with Deck and Extra Deck.
     cells.push(
-      <Box key="opp-hand" sx={{ gridColumn: `2 / ${cols}`, gridRow: R.oppPiles, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+      // Hands stay flat: turned back to face the screen on the tilted field.
+      <Box key="opp-hand" sx={{ gridColumn: `2 / ${cols}`, gridRow: R.oppPiles, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", transform: `rotateX(${-TILT_DEG}deg)` }}>
         {p.oppHand}
       </Box>,
-      <Box key="my-hand" sx={{ gridColumn: `2 / ${cols}`, gridRow: R.myPiles, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+      <Box key="my-hand" sx={{ gridColumn: `2 / ${cols}`, gridRow: R.myPiles, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", transform: `rotateX(${-TILT_DEG}deg)` }}>
         {p.myHand}
       </Box>,
     );
   }
 
+  // The field leans back (see tilt.ts): its far edge is drawn at 13/20 of its near edge.
+  const plane = planeGeometry(R.rows * cell + (R.rows - 1) * 4);
   return (
-    <Box
-      // Big impacts shake the whole field (FxOverlay).
-      data-board
-      sx={{
-        position: "relative",
-        display: "grid",
-        gridTemplateColumns: `repeat(${cols}, ${cell}px)`,
-        gridTemplateRows: `repeat(${R.rows}, ${cell}px)`,
-        gap: "4px",
-        justifyContent: "center",
-      }}
-    >
-            {cells}
+    <Box sx={{ perspective: `${plane.perspective}px`, mt: `${plane.marginTop}px`, mb: `${plane.marginBottom}px` }}>
+      <Box
+        // Big impacts shake the whole field (FxOverlay).
+        data-board
+        data-tilt={TILT_DEG}
+        sx={{
+          position: "relative",
+          display: "grid",
+          gridTemplateColumns: `repeat(${cols}, ${cell}px)`,
+          gridTemplateRows: `repeat(${R.rows}, ${cell}px)`,
+          gap: "4px",
+          justifyContent: "center",
+          transform: `rotateX(${TILT_DEG}deg) scale(${plane.scale})`,
+          transformStyle: "preserve-3d",
+        }}
+      >
+        {cells}
+      </Box>
     </Box>
   );
 }
@@ -717,7 +794,8 @@ export function HandRow({
               code={known ? c.code : 0}
               width={width}
               faceDown={!known}
-              flipped={flipped}
+              // The opponent's revealed cards read the right way up, like yours.
+              flipped={flipped && !known}
               trackId={c.id}
               chainLinks={chainLinks.get(c.id)}
               highlight={linked.has(c.id) ? "linked" : selectCards?.has(c.id) ? "select" : actionable.has(c.id) ? "action" : null}

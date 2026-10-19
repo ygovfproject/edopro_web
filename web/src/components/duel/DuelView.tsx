@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Box,
@@ -31,6 +31,7 @@ import { CardImage, cardHeight } from "../CardImage";
 import SideDeckDialog from "./SideDeckDialog";
 import LinesOverlay, { type Link } from "./LinesOverlay";
 import FxOverlay from "./FxOverlay";
+import { TILT_RATIO } from "./tilt";
 import { LiquidMetal } from "./fx/LiquidMetal";
 import type { DuelClient } from "@/lib/game/client";
 import { LOC, type DuelCard, type DuelState } from "@/lib/game/duel";
@@ -58,6 +59,10 @@ const HAND_GAP = 14;
 function useCardWidth(field: HTMLElement | null, block: HTMLElement | null, boardRows: number, handsOutside: boolean) {
   const [w, setW] = useState(56);
   const [, remeasure] = useState(0);
+  // Smallest width that overflowed at the current field window size. The tilted field's
+  // height doesn't grow in proportion to the cards, so without this the fit can step up,
+  // overflow, step down and repeat forever.
+  const tooBig = useRef({ size: "", w: Infinity });
   // Window or field window resized: render again so the fit below runs.
   useEffect(() => {
     if (!field) return;
@@ -87,8 +92,14 @@ function useCardWidth(field: HTMLElement | null, block: HTMLElement | null, boar
     const byH = slackH >= 0 ? (slackH - rows) / (rows * k) : slackH / (rows * k);
     const byW = (availW - boardW) / (7 * k);
     const d = Math.floor(Math.min(byH, byW));
+    const size = `${Math.round(availW)}x${Math.round(availH)}`;
+    if (tooBig.current.size !== size) tooBig.current = { size, w: Infinity };
+    const overflows = slackH < 0 || availW < boardW;
+    if (overflows) tooBig.current.w = Math.min(tooBig.current.w, w);
     if (d === 0) return;
-    const next = Math.max(24, Math.min(MAX_CARD_W, w + d));
+    let next = Math.max(24, Math.min(MAX_CARD_W, w + d));
+    // Never grow back to a width that already didn't fit here.
+    if (next > w && next >= tooBig.current.w) next = Math.max(w, tooBig.current.w - 1);
     if (next !== w) setW(next);
   });
   return w;
@@ -182,9 +193,19 @@ export default function DuelView({
     else setPlaceSel(next);
   };
 
+  // Leaving a card clears the hover a moment later, so a leave-and-enter flicker (the
+  // tilted field's hit testing can briefly report the cell under the card) doesn't make
+  // the cards bound to it blink.
+  const hoverLeave = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onHover = useCallback((card: DuelCard | null, code: number) => {
-    setHoverId(card ? card.id : null);
+    if (hoverLeave.current) clearTimeout(hoverLeave.current);
+    hoverLeave.current = null;
+    if (card) setHoverId(card.id);
+    else hoverLeave.current = setTimeout(() => setHoverId(null), 80);
     if (code) setHover({ code, card });
+  }, []);
+  useEffect(() => () => {
+    if (hoverLeave.current) clearTimeout(hoverLeave.current);
   }, []);
 
   // Choosing cards that are all on the field or in a hand: done right there, no pop-up.
@@ -293,15 +314,21 @@ export default function DuelView({
     if (onBoard && boardSel) return boardSel.canCancel ? (boardSel.kind === "unselect" ? respond.unselect(null) : respond.cards(null)) : null;
     return showPrompt ? cancelAnswer(prompt.msg) : null;
   }, [prompt, onBoard, boardSel, showPrompt]);
+  // A card list window (Extra Deck, GY, Xyz materials...) open on top closes first.
+  // (The materials window also closes by itself once the monster has none left.)
+  const cardWindowOpen = !!pileView || (materialsOf !== null && duel.allCards().some((c) => c.id === materialsOf && c.overlays.length > 0));
   useEffect(() => {
-    if (!cancelWithRightClick) return;
+    if (!cancelWithRightClick && !cardWindowOpen) return;
     const onMenu = (e: MouseEvent) => {
       e.preventDefault();
-      client.respond(cancelWithRightClick);
+      if (cardWindowOpen) {
+        setPileView(null);
+        setMaterialsOf(null);
+      } else if (cancelWithRightClick) client.respond(cancelWithRightClick);
     };
     window.addEventListener("contextmenu", onMenu);
     return () => window.removeEventListener("contextmenu", onMenu);
-  }, [cancelWithRightClick, client]);
+  }, [cancelWithRightClick, cardWindowOpen, client]);
   const hint = (() => {
     if (!msg) return duel.waiting ? "Waiting for opponent…" : "";
     if (msg.type === OcgMessageType.SELECT_IDLECMD) return "Your move: click a highlighted card, or choose a phase.";
@@ -413,11 +440,13 @@ export default function DuelView({
   // Follows the monster while the dialog is open; closes once it has no materials left.
   const materialsHolder = materialsOf !== null ? duel.allCards().find((c) => c.id === materialsOf && c.overlays.length > 0) : undefined;
 
-  // Both hands use the same card size.
+  // The opponent's hand is farther away: its cards are as wide as the top edge of the
+  // farthest cards on the field (13/20 of yours, and 5% less, as the far row's cards sit
+  // inside their cells).
   const oppHand = (maxWidth?: number) => (
     <HandRow
       cards={duel.players[opp].hand}
-      width={W}
+      width={Math.round(W * TILT_RATIO * 0.95)}
       maxWidth={maxWidth}
       hidden
       flipped
