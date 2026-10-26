@@ -35,6 +35,7 @@ import DeckManager from "./decks/DeckManager";
 import OnlineLobby from "./online/OnlineLobby";
 import RoomView from "./room/RoomView";
 import DuelView from "./duel/DuelView";
+import { Watcher } from "./watch/RandomWatch";
 
 /** Link to this site's source code, as the AGPL asks for network services. */
 const SOURCE_URL = process.env.NEXT_PUBLIC_SOURCE_URL || "";
@@ -97,6 +98,8 @@ function Shell() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  // Not signed in: no lobby, just duels to watch (as on /watch) under the navbar.
+  const guest = authReady && !user;
 
   // The Decks tab is only there when signed in.
   useEffect(() => {
@@ -110,16 +113,17 @@ function Shell() {
     if (restored.current || loading || !config || !authReady) return;
     restored.current = true;
     const session = readSession();
-    if (!session || client) return;
+    // Guests can't play: a saved room is only rejoined once signed in.
+    if (!session || client || !user) return;
     openClient(session.server).join(session.room, session.password);
   }, [loading, config, authReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Keep the URL pointing at the current room, so a reload can rejoin it.
   useEffect(() => {
-    if (!restored.current) return;
+    if (!restored.current || guest) return;
     if (client && client.roomId > 0 && client.status !== "closed") writeSession(client.serverId, client.roomId, client.password);
     else if (!client) clearSession();
-  }, [client, client?.roomId, client?.status]);
+  }, [client, client?.roomId, client?.status, guest]);
 
   // Leaving the page mid-duel loses it: the server counts a disconnect as a loss.
   useEffect(() => {
@@ -135,18 +139,70 @@ function Shell() {
 
   // A connection that ended before a duel started goes back to the lobby with its error.
   useEffect(() => {
+    // (Watching as a guest skips rooms that end like this by itself.)
+    if (guest) return;
     if (client && client.status === "closed" && !client.duel.started) {
       setToast(client.error ?? "Disconnected");
       closeClient();
     }
-  }, [client, client?.status, closeClient]);
+  }, [client, client?.status, closeClient, guest]);
 
-  if (loading) {
+  if (loading || !authReady) {
     return (
       <Stack sx={{ height: "100vh", alignItems: "center", justifyContent: "center" }} spacing={2}>
         <CircularProgress />
-        <Typography color="text.secondary">{loading}</Typography>
+        <Typography color="text.secondary">{loading || "Signing in…"}</Typography>
       </Stack>
+    );
+  }
+
+  const signInButton = authReady && !user && (
+    <Button variant="contained" startIcon={<LoginIcon />} onClick={() => setAuthOpen(true)}>
+      Sign in
+    </Button>
+  );
+  const settingsButton = (
+    <Tooltip title="Settings">
+      <IconButton onClick={() => setSettingsOpen(true)}>
+        <SettingsIcon />
+      </IconButton>
+    </Tooltip>
+  );
+  const dialogs = (
+    <>
+      <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} onSignIn={() => setAuthOpen(true)} />
+      <AuthDialog open={authOpen} onClose={() => setAuthOpen(false)} />
+      {/* How a sign-in or link that just came back to this page went. */}
+      <Snackbar open={!!authNotice} autoHideDuration={8000} onClose={clearAuthNotice} anchorOrigin={{ vertical: "bottom", horizontal: "center" }}>
+        <Alert severity={authNotice?.severity ?? "info"} onClose={clearAuthNotice} variant="filled">
+          {authNotice?.text}
+        </Alert>
+      </Snackbar>
+    </>
+  );
+
+  if (guest) {
+    return (
+      <Box sx={{ height: "100vh", display: "flex", flexDirection: "column" }}>
+        <AppBar position="static" color="default" elevation={0} sx={{ borderBottom: 1, borderColor: "divider" }}>
+          <Toolbar variant="dense" sx={{ gap: 2 }}>
+            <Typography variant="h6" sx={{ fontWeight: 800, letterSpacing: 0.3, flex: 1 }}>
+              EDOPro Web
+            </Typography>
+            <Tooltip title="Guest: sign in to duel">
+              <Typography variant="body2" color="text.secondary" sx={{ display: { xs: "none", sm: "block" } }}>
+                Watching
+              </Typography>
+            </Tooltip>
+            {signInButton}
+            {settingsButton}
+          </Toolbar>
+        </AppBar>
+        <Box sx={{ flex: 1, minHeight: 0 }}>
+          <Watcher height="100%" />
+        </Box>
+        {dialogs}
+      </Box>
     );
   }
 
@@ -174,11 +230,7 @@ function Shell() {
             <Tab label="Online" />
             {user && <Tab label="Decks" />}
           </Tabs>
-          {authReady && !user && (
-            <Button variant="contained" startIcon={<LoginIcon />} onClick={() => setAuthOpen(true)}>
-              Sign in
-            </Button>
-          )}
+          {signInButton}
           {/* While the name can be changed (no 24-hour wait running), say where. */}
           <Tooltip
             title={
@@ -193,11 +245,7 @@ function Shell() {
               {playerName}
             </Typography>
           </Tooltip>
-          <Tooltip title="Settings">
-            <IconButton onClick={() => setSettingsOpen(true)}>
-              <SettingsIcon />
-            </IconButton>
-          </Tooltip>
+          {settingsButton}
         </Toolbar>
       </AppBar>
       {/* The deck editor uses the whole width, like EDOPro's. */}
@@ -214,8 +262,7 @@ function Shell() {
         )}
         {tab === 1 && user ? <DeckManager /> : <OnlineLobby onError={setToast} onSignIn={() => setAuthOpen(true)} />}
       </Container>
-      <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} onSignIn={() => setAuthOpen(true)} />
-      <AuthDialog open={authOpen} onClose={() => setAuthOpen(false)} />
+      {dialogs}
       <Backdrop open={client?.status === "connecting"} sx={{ zIndex: 2000 }}>
         <Stack alignItems="center" spacing={2}>
           <CircularProgress />
@@ -225,12 +272,6 @@ function Shell() {
           </Button>
         </Stack>
       </Backdrop>
-      {/* How a sign-in or link that just came back to this page went. */}
-      <Snackbar open={!!authNotice} autoHideDuration={8000} onClose={clearAuthNotice} anchorOrigin={{ vertical: "bottom", horizontal: "center" }}>
-        <Alert severity={authNotice?.severity ?? "info"} onClose={clearAuthNotice} variant="filled">
-          {authNotice?.text}
-        </Alert>
-      </Snackbar>
       <Snackbar open={!!toast} autoHideDuration={6000} onClose={() => setToast(null)} anchorOrigin={{ vertical: "bottom", horizontal: "center" }}>
         <Alert severity="error" onClose={() => setToast(null)} variant="filled">
           {toast}

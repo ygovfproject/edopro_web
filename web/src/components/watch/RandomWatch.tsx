@@ -28,7 +28,11 @@ export default function RandomWatch() {
   );
 }
 
-function Watcher() {
+/**
+ * The watching itself, inside an AppProvider: also what guests see on the main page (under
+ * the navbar, `height` tall). Leaving it (e.g. on signing in) closes the duel it watched.
+ */
+export function Watcher({ height = "100vh" }: { height?: string }) {
   const { loading, config, client, openClient, closeClient } = useApp();
   useClientState(client);
   const proxy = config?.proxyUrl.replace(/\/+$/, "") ?? "";
@@ -38,6 +42,8 @@ function Watcher() {
   const current = useRef<string | null>(null);
   const searching = useRef(false);
   const retry = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Still on screen: a search that finishes after it is gone must not join anything. */
+  const alive = useRef(true);
 
   const next = useCallback(async () => {
     if (!proxy || searching.current) return;
@@ -74,11 +80,13 @@ function Watcher() {
         fresh = all;
       }
       if (!fresh.length) {
+        if (!alive.current) return;
         current.current = null;
         setMessage(servers.length ? "No duels to watch right now. Checking again…" : "Can't reach the servers. Trying again…");
         retry.current = setTimeout(() => next(), RETRY_MS);
         return;
       }
+      if (!alive.current) return;
       const pick = fresh[Math.floor(Math.random() * fresh.length)];
       const key = `${pick.server}:${pick.room}`;
       seen.current.add(key);
@@ -97,6 +105,17 @@ function Watcher() {
       if (retry.current) clearTimeout(retry.current);
     };
   }, [loading, config]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Gone (signed in, page left): stop watching.
+  const close = useRef(closeClient);
+  close.current = closeClient;
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      if (retry.current) clearTimeout(retry.current);
+      close.current();
+    };
+  }, []);
 
   const status = client?.status;
   const ended = !!client && status === "closed";
@@ -118,10 +137,10 @@ function Watcher() {
   }, [client, watching, next]);
 
   if (client && watching) {
-    return <DuelView key={current.current ?? ""} client={client} onNext={next} nextAfter={ended ? NEXT_AFTER_MS : undefined} />;
+    return <DuelView key={current.current ?? ""} client={client} onNext={next} nextAfter={ended ? NEXT_AFTER_MS : undefined} height={height} />;
   }
   return (
-    <Stack sx={{ height: "100vh", alignItems: "center", justifyContent: "center" }} spacing={2}>
+    <Stack sx={{ height, alignItems: "center", justifyContent: "center" }} spacing={2}>
       <CircularProgress />
       <Typography color="text.secondary">{loading || message}</Typography>
       {!loading && client && (

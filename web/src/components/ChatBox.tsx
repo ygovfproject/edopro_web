@@ -4,8 +4,12 @@ import { useEffect, useRef, useState } from "react";
 import { Box, IconButton, Stack, TextField, Typography } from "@mui/material";
 import SendIcon from "@mui/icons-material/Send";
 import type { DuelClient } from "@/lib/game/client";
+import { useApp } from "./AppContext";
 
 export default function ChatBox({ client, height = 220 }: { client: DuelClient; height?: number | string }) {
+  const { user } = useApp();
+  // Only signed-in players can write; guests (watching) just read.
+  const canSend = !!user;
   const [text, setText] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
   const last = client.chat[client.chat.length - 1]?.id;
@@ -13,6 +17,7 @@ export default function ChatBox({ client, height = 220 }: { client: DuelClient; 
     endRef.current?.scrollIntoView({ block: "end" });
   }, [last]);
   const send = () => {
+    if (!canSend) return;
     client.sendChat(text);
     setText("");
   };
@@ -43,7 +48,8 @@ export default function ChatBox({ client, height = 220 }: { client: DuelClient; 
         <TextField
           size="small"
           fullWidth
-          placeholder="Chat"
+          placeholder={canSend ? "Chat" : "Sign in to chat"}
+          disabled={!canSend}
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
@@ -51,7 +57,7 @@ export default function ChatBox({ client, height = 220 }: { client: DuelClient; 
           }}
           slotProps={{ htmlInput: { maxLength: 255 } }}
         />
-        <IconButton size="small" onClick={send} disabled={!text.trim()}>
+        <IconButton size="small" onClick={send} disabled={!canSend || !text.trim()}>
           <SendIcon fontSize="small" />
         </IconButton>
       </Stack>

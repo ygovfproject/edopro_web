@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
+import { createPortal } from "react-dom";
 import { CardImage, cardHeight, cardRect, forgetVanish, vanishRect } from "../CardImage";
 import { planeFrame, screenToLocal, tiltOf, toPlane, type PlaneFrame } from "./tilt";
 import { zoneKey } from "@/lib/game/actions";
@@ -971,7 +972,10 @@ function LinkIn({
   const grow = Math.round(FADE_MS * LINK_SPEED);
   const out = Math.max(tl.reveal + grow, tl.drop - 180);
   const layer: CSSProperties = { position: "absolute", inset: 0, width: "100%", height: "100%", display: "block" };
-  return (
+  // Drawn under the field (see FxUnderlay), so the board's own card, growing in and
+  // winding up in the middle of it, is always in front of the frame and its arrows.
+  const under = typeof document !== "undefined" ? document.querySelector<HTMLElement>("[data-fx-under]") : null;
+  const content = (
     <>
       <div
         style={{
@@ -1002,6 +1006,16 @@ function LinkIn({
           "grow"), drawn above these effects, so it winds up and falls as one. */}
     </>
   );
+  return under ? createPortal(content, under) : content;
+}
+
+/**
+ * A layer for effects that belong behind the field's cards (the Link frame): placed before
+ * the field in the field window, so the field is drawn over it. Same page coordinates as
+ * the overlay.
+ */
+export function FxUnderlay() {
+  return <div data-fx-under style={{ position: "fixed", inset: 0, pointerEvents: "none", overflow: "hidden" }} />;
 }
 
 /* ---------- battle ---------- */

@@ -30,7 +30,7 @@ import ChatBox from "../ChatBox";
 import { CardImage, cardHeight } from "../CardImage";
 import SideDeckDialog from "./SideDeckDialog";
 import LinesOverlay, { type Link } from "./LinesOverlay";
-import FxOverlay from "./FxOverlay";
+import FxOverlay, { FxUnderlay } from "./FxOverlay";
 import { TILT_RATIO } from "./tilt";
 import { LiquidMetal } from "./fx/LiquidMetal";
 import type { DuelClient } from "@/lib/game/client";
@@ -128,8 +128,11 @@ export default function DuelView({
   client,
   onNext,
   nextAfter,
+  height = "100vh",
 }: {
   client: DuelClient;
+  /** How tall it is (the whole window unless something sits above it, like a navbar). */
+  height?: string;
   /** Random watching (see RandomWatch): a "Next room" button instead of "Leave". */
   onNext?: () => void;
   /** ...and when the duel is over, the next one is joined after this long (ms). */
@@ -605,7 +608,7 @@ export default function DuelView({
 
   return (
     <FieldWindow.Provider value={field}>
-    <Box sx={{ height: "100vh", display: "flex", overflow: "hidden" }}>
+    <Box sx={{ height, display: "flex", overflow: "hidden" }}>
       {/* Left: card details. Everything around the field window is layered above it, so
           pop-ups and effects from the field never cover it. */}
       <Paper
@@ -647,6 +650,7 @@ export default function DuelView({
         {/* Behind everything in the field window: the moving liquid metal surface (ignores the
             mouse; zIndex -1 keeps it under the field within the window's own layer). */}
         <LiquidMetal style={{ zIndex: -1 }} />
+        <FxUnderlay />
         {/* LP bar, hand, field, hand, LP bar as one block, centred in the field window. The LP
             bars are as wide as the field; the hands sit against the field's edges. */}
         <Box ref={setBlock} sx={{ width: boardWidth, maxWidth: "100%", flex: "0 0 auto", display: "flex", flexDirection: "column", alignItems: "stretch" }}>
